@@ -40,6 +40,8 @@ public final class AgentsTool implements ToolModule {
         final CallsModel calls = new CallsModel();
         final JTable callTable = new JTable(calls);
         final JPanel toolList = new JPanel();
+        /** Above the chosen agent's tools: every tool, and no question before a change or a send. */
+        final JCheckBox full = Ui.check("Full control: use every tool without asking", false);
         private Agents.Agent chosen;
         private boolean refreshing;
 
@@ -96,7 +98,17 @@ public final class AgentsTool implements ToolModule {
             toolList.setBorder(Ui.pad(8, 10, 8, 10));
             JPanel toolHolder = new JPanel(new BorderLayout());
             toolHolder.setOpaque(false);
-            toolHolder.add(toolList, BorderLayout.NORTH);
+            full.setToolTipText("Requests are sent, Open Suite is changed and its window is driven as the agent asks, with no question to you");
+            full.addActionListener(e -> { if (!refreshing && chosen != null) agents.setFullControl(chosen, full.isSelected()); });
+            JPanel fullRow = new JPanel(new BorderLayout());
+            fullRow.setOpaque(false);
+            fullRow.setBorder(Ui.pad(10, 10, 0, 10));
+            fullRow.add(full, BorderLayout.WEST);
+            JPanel toolSide = new JPanel(new BorderLayout());
+            toolSide.setOpaque(false);
+            toolSide.add(fullRow, BorderLayout.NORTH);
+            toolSide.add(toolList, BorderLayout.CENTER);
+            toolHolder.add(toolSide, BorderLayout.NORTH);
             JTabbedPane tabs = new JTabbedPane();
             tabs.setFont(Ui.PLAIN);
             tabs.addTab("Activity", Ui.scroll(callTable));
@@ -157,10 +169,13 @@ public final class AgentsTool implements ToolModule {
 
         private void refreshTools() {
             toolList.removeAll();
+            full.setEnabled(chosen != null);
+            full.setSelected(chosen != null && chosen.fullControl());
             if (chosen != null) {
                 Agents.Agent a = chosen;
                 for (String tool : McpServer.toolNames()) {
-                    JCheckBox box = Ui.check(tool + (McpServer.readOnly(tool) ? "" : "  (changes something, asks first)"), a.mayUse(tool));
+                    JCheckBox box = Ui.check(tool + (McpServer.readOnly(tool) || a.fullControl() ? "" : "  (changes something, asks first)"), a.mayUse(tool));
+                    box.setEnabled(!a.fullControl());
                     box.setToolTipText(McpServer.description(tool));
                     box.addActionListener(e -> agents.setTool(a, tool, box.isSelected()));
                     toolList.add(box);
@@ -173,7 +188,7 @@ public final class AgentsTool implements ToolModule {
         private String lineOf(Agents.Agent a) {
             if (agents.refused(a)) return "Paused";
             int n = a.calls().size();
-            return n == 0 ? "No calls yet" : n + (n == 1 ? " call" : " calls");
+            return (n == 0 ? "No calls yet" : n + (n == 1 ? " call" : " calls")) + (a.fullControl() ? ", full control" : "");
         }
 
         /** One agent's card: its name and state, its switch, and its menu. */
@@ -227,25 +242,38 @@ public final class AgentsTool implements ToolModule {
 
         Agents.Agent chosen() { return chosen; }
 
+        /** The words of a question about an agent, as text and never markup, in a window no agent may work. */
+        private static JComponent own(String words) {
+            JLabel label = new JLabel();
+            label.putClientProperty("html.disable", Boolean.TRUE);
+            label.setText(words);
+            return own(label);
+        }
+
+        private static JComponent own(JComponent shown) {
+            shown.putClientProperty(UiControl.OFF_LIMITS, Boolean.TRUE);
+            return shown;
+        }
+
         private JPopupMenu agentMenu(Agents.Agent a) {
             JPopupMenu m = new JPopupMenu();
             JMenuItem rename = new JMenuItem("Rename...");
             rename.setFont(Ui.PLAIN);
             rename.addActionListener(e -> {
-                String n = (String) JOptionPane.showInputDialog(this, "Name of the agent:", "Rename agent", JOptionPane.PLAIN_MESSAGE, null, null, a.name());
+                String n = (String) JOptionPane.showInputDialog(this, own("Name of the agent:"), "Rename agent", JOptionPane.PLAIN_MESSAGE, null, null, a.name());
                 if (n != null && !n.isBlank()) agents.rename(a, n);
             });
             JMenuItem token = new JMenuItem("New token...");
             token.setFont(Ui.PLAIN);
             token.addActionListener(e -> {
-                if (JOptionPane.showConfirmDialog(this, "The agent's present token stops working at once. Make a new one?", "New token",
+                if (JOptionPane.showConfirmDialog(this, own("The agent's present token stops working at once. Make a new one?"), "New token",
                         JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
                 showConnection(a.name(), agents.renewToken(a));
             });
             JMenuItem delete = new JMenuItem("Delete agent");
             delete.setFont(Ui.PLAIN);
             delete.addActionListener(e -> {
-                if (JOptionPane.showConfirmDialog(this, "Delete " + a.name() + "? Its token stops working at once.", "Delete agent",
+                if (JOptionPane.showConfirmDialog(this, own("Delete " + a.name() + "? Its token stops working at once."), "Delete agent",
                         JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION) agents.remove(a);
             });
             m.add(rename);
@@ -257,7 +285,7 @@ public final class AgentsTool implements ToolModule {
 
         /** Connect MCP agent: a name, then how to connect it, with its token shown this once. */
         private void connect() {
-            String name = (String) JOptionPane.showInputDialog(this, "Name of the agent, such as the tool that will use it:", CONNECT,
+            String name = (String) JOptionPane.showInputDialog(this, own("Name of the agent, such as the tool that will use it:"), CONNECT,
                     JOptionPane.PLAIN_MESSAGE, null, null, "Agent " + (agents.all().size() + 1));
             if (name == null) return;
             String token = agents.add(name);
@@ -268,7 +296,7 @@ public final class AgentsTool implements ToolModule {
 
         /** How to connect an agent: the address, its token, and a client configuration to copy. Shown once for each token. */
         void showConnection(String name, String token) {
-            JOptionPane.showMessageDialog(this, connectionPanel(service.endpoint(), token), "Connect " + name, JOptionPane.PLAIN_MESSAGE);
+            JOptionPane.showMessageDialog(this, own(connectionPanel(service.endpoint(), token)), "Connect " + name, JOptionPane.PLAIN_MESSAGE);
         }
 
         static JPanel connectionPanel(String endpoint, String token) {
@@ -290,6 +318,7 @@ public final class AgentsTool implements ToolModule {
             JPanel p = Ui.vbox(about, Box.createVerticalStrut(10), Ui.form("Server:", address, "Token:", Ui.row(tokenField, copyToken)),
                     Box.createVerticalStrut(10), Ui.scroll(config), Box.createVerticalStrut(6), Ui.row(copyConfig));
             p.setBorder(Ui.pad(4, 4, 4, 4));
+            p.putClientProperty(UiControl.SECRET, Boolean.TRUE);
             return p;
         }
 

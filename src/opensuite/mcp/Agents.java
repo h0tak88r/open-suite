@@ -39,12 +39,13 @@ public final class Agents {
         volatile String name;
         volatile String tokenHash;
         volatile boolean paused;
+        volatile boolean fullControl;
         final Set<String> tools;
         final String created;
         private final Deque<Call> calls = new ArrayDeque<>();
 
-        Agent(int id, String name, String tokenHash, boolean paused, Set<String> tools, String created) {
-            this.id = id; this.name = name; this.tokenHash = tokenHash; this.paused = paused;
+        Agent(int id, String name, String tokenHash, boolean paused, boolean fullControl, Set<String> tools, String created) {
+            this.id = id; this.name = name; this.tokenHash = tokenHash; this.paused = paused; this.fullControl = fullControl;
             this.tools = java.util.Collections.synchronizedSet(new LinkedHashSet<>(tools)); this.created = created;
         }
 
@@ -52,8 +53,10 @@ public final class Agents {
         public String name() { return name; }
         public boolean paused() { return paused; }
         public String created() { return created; }
+        /** Whether this agent may use every tool, now and later, and is never asked about: its requests are sent as it makes them. */
+        public boolean fullControl() { return fullControl; }
         /** Whether this agent may call the tool. */
-        public boolean mayUse(String tool) { return tools.contains(tool); }
+        public boolean mayUse(String tool) { return fullControl || tools.contains(tool); }
         /** The calls on record, newest last. */
         public List<Call> calls() { synchronized (calls) { return List.copyOf(calls); } }
     }
@@ -97,7 +100,7 @@ public final class Agents {
         String token = newToken();
         int id = agents.stream().mapToInt(a -> a.id).max().orElse(0) + 1;
         String created = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm").format(new java.util.Date());
-        agents.add(new Agent(id, clean(name, "Agent " + id), hash(token), false, new LinkedHashSet<>(McpServer.toolNames()), created));
+        agents.add(new Agent(id, clean(name, "Agent " + id), hash(token), false, false, new LinkedHashSet<>(McpServer.toolNames()), created));
         save();
         return token;
     }
@@ -122,6 +125,12 @@ public final class Agents {
 
     public void setPaused(Agent a, boolean paused) {
         a.paused = paused;
+        save();
+    }
+
+    /** Let the agent use every tool without being asked about, or go back to its own tools and to asking before each change. */
+    public void setFullControl(Agent a, boolean on) {
+        a.fullControl = on;
         save();
     }
 
@@ -178,6 +187,7 @@ public final class Agents {
              .append(",\"name\":").append(Json.quote(a.name))
              .append(",\"hash\":").append(Json.quote(a.tokenHash))
              .append(",\"paused\":").append(a.paused)
+             .append(",\"fullControl\":").append(a.fullControl)
              .append(",\"created\":").append(Json.quote(a.created))
              .append(",\"tools\":[").append(String.join(",", tools.stream().map(Json::quote).toList())).append("]}");
         }
@@ -194,12 +204,12 @@ public final class Agents {
         Set<String> known = new LinkedHashSet<>(McpServer.toolNames());
         for (JsonValue v : list.asArray()) {
             if (!v.isObject()) continue;
-            JsonValue id = v.get("id"), name = v.get("name"), hash = v.get("hash"), paused = v.get("paused"), created = v.get("created"), tools = v.get("tools");
+            JsonValue id = v.get("id"), name = v.get("name"), hash = v.get("hash"), paused = v.get("paused"), created = v.get("created"), tools = v.get("tools"), full = v.get("fullControl");
             if (id == null || !id.isNumber() || hash == null || hash.asString() == null || !hash.asString().matches("[0-9a-f]{64}")) continue;
             Set<String> allowed = new LinkedHashSet<>();
             if (tools != null && tools.isArray()) for (JsonValue t : tools.asArray()) if (t.asString() != null && known.contains(t.asString())) allowed.add(t.asString());
             agents.add(new Agent(id.asInt(), clean(name == null ? null : name.asString(), "Agent " + id.asInt()), hash.asString(),
-                    paused != null && paused.isBoolean() && paused.asBoolean(), allowed, created == null || created.asString() == null ? "" : created.asString()));
+                    paused != null && paused.isBoolean() && paused.asBoolean(), full != null && full.isBoolean() && full.asBoolean(), allowed, created == null || created.asString() == null ? "" : created.asString()));
         }
     }
 }
