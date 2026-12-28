@@ -258,6 +258,13 @@ public final class McpAgentsTest {
                 JCheckBox first = all(p[0].toolList, JCheckBox.class).get(0);
                 first.doClick();
                 Expect.isFalse(service.agents().all().get(0).mayUse(McpServer.toolNames().get(0)), "a tool switched off for it");
+                Expect.isFalse(p[0].full.isSelected(), "full control is off until it is given");
+                p[0].full.doClick();
+                Expect.isTrue(service.agents().all().get(0).fullControl() && service.agents().all().get(0).mayUse(McpServer.toolNames().get(0)), "given: every tool may be used");
+                p[0].refresh();
+                Expect.isTrue(p[0].full.isSelected() && !all(p[0].toolList, JCheckBox.class).get(0).isEnabled(), "and the list of tools says so");
+                p[0].full.doClick();
+                Expect.isFalse(service.agents().all().get(0).mayUse(McpServer.toolNames().get(0)), "taken back: its own tools again");
                 JPanel howTo = AgentsTool.AgentsPanel.connectionPanel("http://127.0.0.1:9877/mcp", "abc");
                 Expect.isTrue(paints(howTo, 600, 360), "the connection details paint");
                 Expect.isTrue(AgentsTool.AgentsPanel.configuration("http://127.0.0.1:9877/mcp", "abc").contains("\"Authorization\": \"Bearer abc\""), "with the token in the configuration");

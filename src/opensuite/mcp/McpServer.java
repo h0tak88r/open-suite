@@ -17,7 +17,7 @@ import java.util.Set;
 /**
  * Local, stateless MCP Streamable HTTP transport for the current project. A client is known by its agent's token: an agent that is
  * paused is refused, sees only the tools it may use, and each call it makes is put on its record. Calls that change something in
- * Open Suite are asked about first.
+ * Open Suite are asked about first, unless the person gave the agent full control.
  */
 public final class McpServer implements AutoCloseable {
     private static final String VERSION = "2025-11-25";
@@ -26,7 +26,8 @@ public final class McpServer implements AutoCloseable {
     private static final String SUPPORTED_VERSIONS = "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\"]";
     private static final String SERVER_INFO = "{\"name\":\"open-suite\",\"version\":\"1.0.0\"}";
     private static final String CACHE_HINTS = "\"ttlMs\":0,\"cacheScope\":\"private\"";
-    private static final int REQUEST_LIMIT = 16 * 1024;
+    /** Room for a request with a large body or long cookies, which an agent sends whole. */
+    private static final int REQUEST_LIMIT = 4 * 1024 * 1024;
     private static final String EMPTY_SCHEMA = """
             {"type":"object","properties":{},"additionalProperties":false}
             """;
@@ -81,6 +82,75 @@ public final class McpServer implements AutoCloseable {
               "tabName":{"type":"string"}},
              "required":["content","targetHostname","targetPort","usesHttps"],"additionalProperties":false}
             """;
+    /** The two choices every tool that opens a Repeater tab has besides its own. */
+    private static final String SEND_FIELDS = """
+            "send":{"type":"boolean","default":false,"description":"Press Send in the new tab and return the response."},
+              "timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"default":60}""";
+    private static final String HISTORY_REPEATER_SCHEMA = """
+            {"type":"object","properties":{"id":{"type":"integer","minimum":1},
+              %s},"required":["id"],"additionalProperties":false}
+            """.formatted(SEND_FIELDS);
+    private static final String REPEATER_OPEN_SCHEMA = REPEATER_TAB_SCHEMA.replace("\"tabName\":{\"type\":\"string\"}},",
+            "\"tabName\":{\"type\":\"string\"}," + SEND_FIELDS + "},");
+    private static final String TAB_ID_SCHEMA = """
+            {"type":"object","properties":{"tabId":{"type":"integer","minimum":1}},
+             "required":["tabId"],"additionalProperties":false}
+            """;
+    private static final String REPEATER_EDIT_SCHEMA = """
+            {"type":"object","properties":{"tabId":{"type":"integer","minimum":1},
+              "content":{"type":"string","description":"The whole new request."},
+              "targetHostname":{"type":"string","minLength":1},"targetPort":{"type":"integer","minimum":1,"maximum":65535},
+              "usesHttps":{"type":"boolean"},"mode":{"type":"string","enum":["HTTP_1","HTTP_2","HTTP_2_IGNORE_ALPN","AUTO"]},
+              "tabName":{"type":"string","minLength":1}},"required":["tabId"],"minProperties":2,"additionalProperties":false}
+            """;
+    private static final String REPEATER_SEND_SCHEMA = """
+            {"type":"object","properties":{"tabId":{"type":"integer","minimum":1},
+              "content":{"type":"string","description":"Put this whole request in the tab first."},
+              "timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"default":60}},
+             "required":["tabId"],"additionalProperties":false}
+            """;
+    private static final String SCREENSHOT_SCHEMA = """
+            {"type":"object","properties":{
+              "tool":{"type":"string","description":"Open this tool first, such as repeater or proxy."},
+              "repeaterTabId":{"type":"integer","minimum":1,"description":"Open Repeater on this tab first."},
+              "window":{"type":"integer","description":"A window's id from ui_snapshot; by default the one in use."},
+              "id":{"type":"integer","description":"Only this part, by its id from ui_snapshot."},
+              "scale":{"type":"number","minimum":0.25,"maximum":3,"default":1,"description":"2 gives sharper text; ui_click places are pixels at scale 1."},
+              "saveTo":{"type":"string","description":"Also write the PNG to this absolute path. An existing file is never replaced."},
+              "includeImage":{"type":"boolean","default":true}},"additionalProperties":false}
+            """;
+    private static final String UI_SNAPSHOT_SCHEMA = """
+            {"type":"object","properties":{"window":{"type":"integer"},
+              "labels":{"type":"boolean","default":false,"description":"List plain labels too."}},"additionalProperties":false}
+            """;
+    private static final String UI_CLICK_SCHEMA = """
+            {"type":"object","properties":{"id":{"type":"integer"},"window":{"type":"integer"},
+              "x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"],"default":"left"},
+              "clicks":{"type":"integer","minimum":1,"maximum":3,"default":1},
+              "modifiers":{"type":"array","items":{"type":"string","enum":["shift","ctrl","alt","meta"]}}},"additionalProperties":false}
+            """;
+    private static final String UI_SET_SCHEMA = """
+            {"type":"object","properties":{"id":{"type":"integer"},"text":{"type":"string"},"selected":{"type":"boolean"},
+              "index":{"type":"integer","minimum":0}},"required":["id"],"minProperties":2,"maxProperties":2,"additionalProperties":false}
+            """;
+    private static final String UI_TYPE_SCHEMA = """
+            {"type":"object","properties":{"id":{"type":"integer"},"text":{"type":"string"}},"required":["text"],"additionalProperties":false}
+            """;
+    private static final String UI_KEY_SCHEMA = """
+            {"type":"object","properties":{"id":{"type":"integer"},"key":{"type":"string","minLength":1,"maxLength":60}},
+             "required":["key"],"additionalProperties":false}
+            """;
+    private static final String UI_SCROLL_SCHEMA = """
+            {"type":"object","properties":{"id":{"type":"integer"},"window":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},
+              "notches":{"type":"integer","minimum":-100,"maximum":100}},"required":["notches"],"additionalProperties":false}
+            """;
+    private static final String UI_MENU_SCHEMA = """
+            {"type":"object","properties":{"path":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6}},
+             "required":["path"],"additionalProperties":false}
+            """;
+    private static final String TOOL_NAME_SCHEMA = """
+            {"type":"object","properties":{"name":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false}
+            """;
     private static final String EDITOR_CONTENT_SCHEMA = """
             {"type":"object","properties":{"text":{"type":"string"}},
              "required":["text"],"additionalProperties":false}
@@ -95,6 +165,8 @@ public final class McpServer implements AutoCloseable {
              "required":["pseudoHeaders","headers","requestBody","targetHostname","targetPort","usesHttps"],
              "additionalProperties":false}
             """;
+    private static final String REPEATER_HTTP2_OPEN_SCHEMA = REPEATER_HTTP2_SCHEMA.replace("\"tabName\":{\"type\":\"string\"}},",
+            "\"tabName\":{\"type\":\"string\"}," + SEND_FIELDS + "},");
     private static final String COLLABORATOR_PAYLOAD_SCHEMA = """
             {"type":"object","properties":{"customData":{"type":"string","maxLength":29,
              "pattern":"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$"}},"additionalProperties":false}
@@ -162,18 +234,35 @@ public final class McpServer implements AutoCloseable {
             new Tool("base64_encode", "Base64 encode UTF-8 text.", TEXT_SCHEMA, true),
             new Tool("base64_decode", "Decode Base64 as UTF-8 text, preserving binary as Base64.", TEXT_SCHEMA, true),
             new Tool("generate_random_string", "Generate random text from the supplied characters.", RANDOM_SCHEMA, true),
-            new Tool("create_repeater", "Open an existing HTTP history entry as an unsent Repeater draft.", ID_SCHEMA, false),
-            new Tool("create_repeater_tab", "Open the supplied HTTP/1.1 request as an unsent Repeater draft.", REPEATER_TAB_SCHEMA, false),
+            new Tool("create_repeater", "Open an existing HTTP history entry in a new Repeater tab. With send, press Send there and return the response.", HISTORY_REPEATER_SCHEMA, false),
+            new Tool("create_repeater_tab", "Open the supplied HTTP/1.1 request in a new Repeater tab. With send, press Send there and return the response.", REPEATER_OPEN_SCHEMA, false),
             new Tool("send_to_intruder", "Open the supplied HTTP/1.1 request as an unsent Intruder tab.", REPEATER_TAB_SCHEMA, false),
             new Tool("send_http1_request", "Send the supplied HTTP/1.1 request to the target and return the response. Sends traffic to a real server; no cookies, redirects or session rules are applied, and the request goes as written.", REPEATER_TAB_SCHEMA, false),
             new Tool("send_http2_request", "Send the supplied HTTP/2 request to the target and return the response. Sends traffic to a real server; no cookies, redirects or session rules are applied.", REPEATER_HTTP2_SCHEMA, false),
             new Tool("set_proxy_intercept_state", "Switch Proxy message interception on or off. While on, the browser's requests wait in Proxy until the user forwards them; switching off forwards what is held.", INTERCEPT_SCHEMA, false),
-            new Tool("create_repeater_tab_http2", "Open the supplied HTTP/2 request as an unsent HTTP/2 Repeater draft.", REPEATER_HTTP2_SCHEMA, false));
+            new Tool("create_repeater_tab_http2", "Open the supplied HTTP/2 request in a new HTTP/2 Repeater tab. With send, press Send there and return the response.", REPEATER_HTTP2_OPEN_SCHEMA, false),
+            new Tool("repeater_list_tabs", "List Repeater's tabs: id, title, group, target, request line, status and how many times each was sent.", EMPTY_SCHEMA, true),
+            new Tool("repeater_get_tab", "Read a Repeater tab: its request, its latest response and its status.", TAB_ID_SCHEMA, true),
+            new Tool("repeater_send", "Press Send in a Repeater tab, optionally putting a new request in it first, and return the response. Sends traffic to a real server, as the tab's own settings say.", REPEATER_SEND_SCHEMA, false),
+            new Tool("repeater_edit_tab", "Change a Repeater tab without sending it: its request, target, protocol or name.", REPEATER_EDIT_SCHEMA, false),
+            new Tool("repeater_select_tab", "Open Repeater on this tab.", TAB_ID_SCHEMA, false),
+            new Tool("repeater_close_tab", "Close a Repeater tab. The last one stays.", TAB_ID_SCHEMA, false),
+            new Tool("repeater_cancel", "Press Cancel in a Repeater tab whose request is still out.", TAB_ID_SCHEMA, false),
+            new Tool("take_screenshot", "Take a picture of Open Suite's window, or of a tool, a Repeater tab or one part of it, and optionally save it as a PNG. Works while the window is behind others.", SCREENSHOT_SCHEMA, false),
+            new Tool("open_tool", "Bring a tool to the front, such as proxy, repeater, intruder or logger.", TOOL_NAME_SCHEMA, false),
+            new Tool("ui_snapshot", "List Open Suite's windows and the buttons, fields, tables, tabs and menus on show in one, with the ids the other ui tools take.", UI_SNAPSHOT_SCHEMA, true),
+            new Tool("ui_click", "Click a part of the window by id, or a place by x and y. Places are pixels of a screenshot at scale 1.", UI_CLICK_SCHEMA, false),
+            new Tool("ui_set", "Set a part by id: text for a field, selected for a checkbox, text or index for a combo or tabs, index for a table, tree or list row.", UI_SET_SCHEMA, false),
+            new Tool("ui_type", "Type text in a part by id, or where the keyboard is.", UI_TYPE_SCHEMA, false),
+            new Tool("ui_key", "Press a key in a part by id, or where the keyboard is. Write it as in ENTER, ctrl SPACE or meta shift F.", UI_KEY_SCHEMA, false),
+            new Tool("ui_scroll", "Turn the mouse wheel over a part or a place; a positive number of notches goes down.", UI_SCROLL_SCHEMA, false),
+            new Tool("ui_menu", "Choose from the menu bar by name, such as [Repeater, Send all tabs in parallel].", UI_MENU_SCHEMA, false));
 
     private final HttpServer server;
     private final java.util.concurrent.ExecutorService workers;
     private final SuiteContext context;
     private final Agents agents;
+    private final UiControl ui;
     /** Asked before a call that changes something: the agent's name and the tool. Nothing is changed unless it says yes. */
     /** What is asked before a changing call: the agent, the tool, and a line on what this call would do ("" when it needs none). */
     public interface ToolAuthorizer { boolean allow(String agent, String tool, String detail); }
@@ -183,6 +272,7 @@ public final class McpServer implements AutoCloseable {
     public McpServer(SuiteContext context, int port, Agents agents) throws IOException {
         this.context = context;
         this.agents = agents;
+        this.ui = new UiControl(context);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 8);
         workers = java.util.concurrent.Executors.newFixedThreadPool(4, Thread.ofVirtual().factory());
         server.setExecutor(workers);
@@ -203,7 +293,9 @@ public final class McpServer implements AutoCloseable {
     }
 
     /** Whether a tool sends a request to a server outside Open Suite, as opposed to reading or changing what is held here. */
-    public static boolean sends(String tool) { return tool.equals("send_http1_request") || tool.equals("send_http2_request"); }
+    public static boolean sends(String tool) {
+        return tool.equals("send_http1_request") || tool.equals("send_http2_request") || tool.equals("repeater_send");
+    }
 
     public static List<String> toolSummaries() {
         return TOOLS.stream().map(tool -> tool.name() + (sends(tool.name()) ? ": sends a request to the target"
@@ -375,7 +467,7 @@ public final class McpServer implements AutoCloseable {
             agents.record(agent, name, "Refused: tool switched off");
             return toolError("This tool is switched off for this agent in Open Suite.");
         }
-        if (!definition.readOnly()) {
+        if (!definition.readOnly() && !agent.fullControl()) {
             boolean allowed;
             try {
                 allowed = toolCallAuthorizer.allow(agent.name(), name, detail(name, arguments));
@@ -430,7 +522,23 @@ public final class McpServer implements AutoCloseable {
                 case "base64_decode" -> toolResult(McpContent.payload(Base64.getDecoder().decode(textArgument(arguments)), StandardCharsets.UTF_8));
                 case "generate_random_string" -> randomString(arguments);
                 case "create_repeater" -> createRepeater(arguments);
-                case "create_repeater_tab" -> createDraft(arguments, "repeater");
+                case "create_repeater_tab" -> createRepeaterTab(arguments);
+                case "repeater_list_tabs" -> repeaterTabs(arguments);
+                case "repeater_get_tab" -> repeaterTab(arguments);
+                case "repeater_send" -> repeaterSend(arguments);
+                case "repeater_edit_tab" -> repeaterEdit(arguments);
+                case "repeater_select_tab" -> repeaterStep(arguments, (c, id) -> { openRepeater(); return c.select(id); }, "selected");
+                case "repeater_close_tab" -> repeaterStep(arguments, opensuite.core.RepeaterControl::close, "closed");
+                case "repeater_cancel" -> repeaterStep(arguments, opensuite.core.RepeaterControl::cancel, "cancelled");
+                case "take_screenshot" -> screenshot(arguments);
+                case "open_tool" -> openTool(arguments);
+                case "ui_snapshot" -> uiSnapshot(arguments);
+                case "ui_click" -> uiClick(arguments);
+                case "ui_set" -> uiSet(arguments);
+                case "ui_type" -> uiType(arguments);
+                case "ui_key" -> uiKey(arguments);
+                case "ui_scroll" -> uiScroll(arguments);
+                case "ui_menu" -> uiMenu(arguments);
                 case "send_http1_request" -> sendRequest(http1Target(arguments), opensuite.core.HttpMode.HTTP_1);
                 case "send_http2_request" -> sendRequest(http2Target(arguments), opensuite.core.HttpMode.HTTP_2);
                 case "send_to_intruder" -> createDraft(arguments, "intruder");
@@ -438,6 +546,8 @@ public final class McpServer implements AutoCloseable {
                 case "create_repeater_tab_http2" -> createRepeaterHttp2Tab(arguments);
                 default -> toolError("Unknown tool.");
             };
+        } catch (UiControl.Refused e) {
+            return toolError(e.getMessage());
         } catch (IllegalArgumentException e) {
             return toolError("Invalid tool arguments.");
         }
@@ -900,15 +1010,25 @@ public final class McpServer implements AutoCloseable {
     }
 
     private String createRepeater(JsonValue arguments) {
-        int id = requiredInteger(arguments, "id", 1);
+        int id = integer(arguments, "id", -1);
+        if (id < 1) throw new IllegalArgumentException();
+        only(arguments, "id", "send", "timeoutSeconds");
+        Target t = historyTarget(id);
+        if (t == null) return toolError("No HTTP request found for this history ID.");
+        return openInRepeater(t, null, arguments, "\"historyId\":" + id);
+    }
+
+    /** The request of a history entry, or null when there is none. */
+    private Target historyTarget(int id) {
         for (var entry : context.store().all()) {
-            if (entry.number() != id) continue;
-            var request = entry.request();
-            if (request == null || entry.service() == null) break;
-            context.sendTo("repeater", entry.service(), request, null, "History #" + id);
-            return toolResult("{\"historyId\":" + id + ",\"status\":\"queued\"}");
+            if (entry.number() == id)
+                return entry.request() == null || entry.service() == null ? null : new Target(entry.service(), entry.request(), "History #" + id);
         }
-        return toolError("No HTTP request found for this history ID.");
+        return null;
+    }
+
+    private String createRepeaterTab(JsonValue arguments) {
+        return openInRepeater(http1Target(without(arguments, "send", "timeoutSeconds")), null, arguments, null);
     }
 
     /** A request to open or send: where, what, and the name a tab for it is given. */
@@ -948,14 +1068,21 @@ public final class McpServer implements AutoCloseable {
     static final int MOST_SHOWN = 4000;
 
     /**
-     * For a send, where it goes and the whole request (its headers and body, cut at {@link #MOST_SHOWN} with the rest counted), and a note
+     * For a send, and for a Repeater tab that is opened to be sent, where it goes and the whole request (its headers and body, cut at {@link #MOST_SHOWN} with the rest counted), and a note
      * when its Host header names somewhere other than the target, so the person asked sees what they allow; "" for any other tool.
      */
     private String detail(String tool, JsonValue arguments) {
-        if (!sends(tool)) return "";
+        boolean opens = tool.startsWith("create_repeater") && Boolean.TRUE.equals(arguments == null ? null : flag(arguments, "send"));
+        if (!sends(tool) && !opens) return "";
         try {
-            Target t = tool.equals("send_http1_request") ? http1Target(arguments) : http2Target(arguments);
-            return describe(t.service(), t.request());
+            JsonValue bare = without(arguments, "send", "timeoutSeconds");
+            Target t = switch (tool) {
+                case "send_http1_request", "create_repeater_tab" -> http1Target(bare);
+                case "create_repeater" -> historyTarget(integer(arguments, "id", -1));
+                case "repeater_send" -> tabTarget(arguments);
+                default -> http2Target(bare);
+            };
+            return (opens ? "The new tab is sent at once:\n" : "") + describe(t.service(), t.request());
         } catch (RuntimeException e) {
             return "";   // the call itself will be refused as invalid
         }
@@ -973,9 +1100,7 @@ public final class McpServer implements AutoCloseable {
     }
 
     private String createRepeaterHttp2Tab(JsonValue arguments) {
-        Target t = http2Target(arguments);
-        context.sendTo("repeater", t.service(), t.request(), null, t.caption(), opensuite.core.HttpMode.HTTP_2);
-        return toolResult("{\"status\":\"queued\",\"target\":" + Json.quote(t.service().url()) + ",\"mode\":\"HTTP/2\"}");
+        return openInRepeater(http2Target(without(arguments, "send", "timeoutSeconds")), opensuite.core.HttpMode.HTTP_2, arguments, null);
     }
 
     /** The most of a response body returned to the agent; the history keeps what was received. */
@@ -1075,12 +1200,329 @@ public final class McpServer implements AutoCloseable {
         return fullName != null ? fullName : shortName;
     }
 
+    // ---- Repeater's tabs ----
+
+    private opensuite.core.RepeaterControl repeater() {
+        var control = context.repeaterControl();
+        if (control == null) throw new UiControl.Refused("The Repeater tool is not available in this session.");
+        return control;
+    }
+
+    /** A step on Repeater's tabs, made on the event thread. */
+    private <T> T inRepeater(java.util.function.Function<opensuite.core.RepeaterControl, T> step) {
+        var control = repeater();
+        T done = UiControl.onEventThread(() -> step.apply(control));
+        if (done == null) throw new UiControl.Refused("Open Suite was too busy to answer. Try again.");
+        return done;
+    }
+
+    private void openRepeater() {
+        if (context.frame() instanceof opensuite.ui.SuiteFrame f) f.selectTool("repeater");
+    }
+
+    private opensuite.core.RepeaterControl.TabInfo tab(int id) {
+        return inRepeater(c -> c.tabs().stream().filter(t -> t.id() == id).findFirst())
+                .orElseThrow(() -> new UiControl.Refused("No Repeater tab has the number " + id + ". repeater_list_tabs lists them."));
+    }
+
+    private opensuite.core.RepeaterControl.TabInfo requestTab(int id) {
+        var t = tab(id);
+        if (t.webSocket()) throw new UiControl.Refused("That is a WebSocket tab. Use the ui tools for it.");
+        return t;
+    }
+
+    /** What repeater_send would send: the tab's request, or the one given to put in it. */
+    private Target tabTarget(JsonValue arguments) {
+        var t = requestTab(integer(arguments, "tabId", -1));
+        String content = string(arguments.get("content"));
+        return new Target(t.service(), content == null ? t.request()
+                : new opensuite.core.HttpMessage(content.getBytes(StandardCharsets.UTF_8)), t.title());
+    }
+
+    private static String tabRow(opensuite.core.RepeaterControl.TabInfo t) {
+        String row = "\"tabId\":" + t.id() + ",\"title\":" + Json.quote(t.title()) + ",\"group\":" + (t.group() == null ? "null" : Json.quote(t.group()))
+                + ",\"selected\":" + t.selected() + ",\"status\":" + Json.quote(t.status());
+        if (t.webSocket()) return row + ",\"kind\":\"websocket\"";
+        return row + ",\"kind\":\"http\",\"target\":" + Json.quote(t.service().host().isEmpty() ? "" : t.service().url()) + ",\"mode\":\"" + t.mode().name()
+                + "\",\"requestLine\":" + Json.quote(t.request().startLine()) + ",\"sending\":" + t.sending() + ",\"sends\":" + t.sends();
+    }
+
+    private String repeaterTabs(JsonValue arguments) {
+        requireEmpty(arguments);
+        return toolResult("{\"tabs\":[" + String.join(",", inRepeater(opensuite.core.RepeaterControl::tabs).stream()
+                .map(t -> "{" + tabRow(t) + "}").toList()) + "]}");
+    }
+
+    private String repeaterTab(JsonValue arguments) {
+        var t = requestTab(requiredInteger(arguments, "tabId", 1));
+        boolean answered = t.response() != null && t.response().raw().length > 0;
+        var reply = answered ? shortened(t.response()) : null;
+        return toolResult("{" + tabRow(t) + ",\"request\":" + McpContent.message(t.request()) + ",\"response\":" + McpContent.message(reply)
+                + ",\"bodyTruncated\":" + (reply != t.response() && answered) + "}");
+    }
+
+    private String repeaterStep(JsonValue arguments, java.util.function.BiFunction<opensuite.core.RepeaterControl, Integer, Boolean> step, String done) {
+        int id = requiredInteger(arguments, "tabId", 1);
+        tab(id);
+        if (!inRepeater(c -> step.apply(c, id))) return toolError(switch (done) {
+            case "closed" -> "The last tab cannot be closed.";
+            case "cancelled" -> "Nothing is being sent in that tab.";
+            default -> "That tab could not be " + done + ".";
+        });
+        return toolResult("{\"tabId\":" + id + ",\"status\":\"" + done + "\"}");
+    }
+
+    private String repeaterEdit(JsonValue arguments) {
+        only(arguments, "tabId", "content", "targetHostname", "targetPort", "usesHttps", "mode", "tabName");
+        int id = integer(arguments, "tabId", -1);
+        if (id < 1 || arguments.keys().size() < 2) throw new IllegalArgumentException();
+        var now = requestTab(id);
+        String host = optionalText(arguments, "targetHostname"), modeName = optionalText(arguments, "mode");
+        int port = integer(arguments, "targetPort", 0);
+        Boolean secure = flag(arguments, "usesHttps");
+        if (arguments.get("targetPort") != null && (port < 1 || port > 65535)) throw new IllegalArgumentException();
+        if (host != null && (host.isBlank() || host.contains("/") || host.contains("\\") || host.chars().anyMatch(Character::isWhitespace)))
+            throw new IllegalArgumentException();
+        opensuite.core.HttpService service = null;
+        if (host != null || port > 0 || secure != null) {
+            boolean tls = secure != null ? secure : now.service().secure();
+            // A change of scheme alone moves a default port with it.
+            int to = port > 0 ? port : now.service().defaultPort() && tls != now.service().secure() ? (tls ? 443 : 80) : now.service().port();
+            service = new opensuite.core.HttpService(host != null ? host : now.service().host(), to, tls);
+        }
+        var mode = modeName == null ? null : opensuite.core.HttpMode.valueOf(modeName);
+        String content = optionalText(arguments, "content"), title = optionalText(arguments, "tabName");
+        var target = service;
+        if (!inRepeater(c -> c.edit(id, target, content, mode, title))) return toolError("That tab is still sending. Wait for it, or use repeater_cancel.");
+        return toolResult("{" + tabRow(tab(id)) + "}");
+    }
+
+    private String repeaterSend(JsonValue arguments) {
+        only(arguments, "tabId", "content", "timeoutSeconds");
+        int id = integer(arguments, "tabId", -1);
+        if (id < 1) throw new IllegalArgumentException();
+        int seconds = timeout(arguments);
+        String content = optionalText(arguments, "content");
+        requestTab(id);
+        if (content != null && !inRepeater(c -> c.edit(id, null, content, null, null)))
+            return toolError("That tab is still sending. Wait for it, or use repeater_cancel.");
+        return sendTab(id, seconds, null);
+    }
+
+    /** Open a request in Repeater and, when asked, send it there. Without Repeater's own control it is handed over as "Send to Repeater" does. */
+    private String openInRepeater(Target t, opensuite.core.HttpMode mode, JsonValue arguments, String more) {
+        boolean send = Boolean.TRUE.equals(flag(arguments, "send"));
+        int seconds = timeout(arguments);
+        String extra = (more == null ? "" : more + ",") + "\"target\":" + Json.quote(t.service().url()) + (mode == null ? "" : ",\"mode\":\"HTTP/2\"");
+        if (context.repeaterControl() == null) {
+            if (send) return toolError("The Repeater tool is not available in this session.");
+            if (mode == null) context.sendTo("repeater", t.service(), t.request(), null, t.caption());
+            else context.sendTo("repeater", t.service(), t.request(), null, t.caption(), mode);
+            return toolResult("{\"status\":\"queued\"," + extra + "}");
+        }
+        int id = inRepeater(c -> c.open(t.service(), t.request(), t.caption(), mode));
+        context.arrived("repeater");
+        return send ? sendTab(id, seconds, extra) : toolResult("{\"status\":\"opened\",\"tabId\":" + id + "," + extra + "}");
+    }
+
+    /** Press Send in a tab and wait for what comes back. */
+    private String sendTab(int id, int seconds, String more) {
+        String head = "{\"tabId\":" + id + "," + (more == null ? "" : more + ",");
+        var sent = inRepeater(c -> java.util.Optional.ofNullable(c.send(id))).orElse(null);
+        if (sent == null) return toolError("That tab is still sending. Wait for it, or use repeater_cancel.");
+        opensuite.core.RepeaterControl.Sent done;
+        try {
+            done = sent.get(seconds, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return toolError("Interrupted while waiting for the response.");
+        } catch (java.util.concurrent.TimeoutException e) {
+            return toolResult(head + "\"status\":\"sending\",\"note\":\"No response after " + seconds
+                    + " seconds; the tab is still waiting. repeater_get_tab reads it later, repeater_cancel stops it.\"}");
+        } catch (java.util.concurrent.ExecutionException e) {
+            return toolError("The request failed: " + e.getCause());
+        }
+        if (!done.answered()) return toolError("The request in tab " + id + " got no response: " + done.status());
+        var reply = shortened(done.response());
+        return toolResult(head + "\"status\":" + done.response().statusCode() + ",\"historyId\":" + done.historyId() + ",\"millis\":" + done.millis()
+                + ",\"tabStatus\":" + Json.quote(done.status()) + ",\"bodyTruncated\":" + (reply != done.response()) + ",\"response\":" + McpContent.message(reply) + "}");
+    }
+
+    private static int timeout(JsonValue arguments) {
+        int seconds = integer(arguments, "timeoutSeconds", 60);
+        if (seconds < 1 || seconds > 600) throw new IllegalArgumentException();
+        return seconds;
+    }
+
+    /** The message itself, or a copy with its body cut at what is returned to an agent. */
+    private static opensuite.core.HttpMessage shortened(opensuite.core.HttpMessage message) {
+        if (message.body().length <= MAX_REPLY_BODY) return message;
+        return new opensuite.core.HttpMessage(java.util.Arrays.copyOf(message.raw(), message.bodyOffset() + MAX_REPLY_BODY));
+    }
+
+    // ---- the window ----
+
+    /** How long a page just brought to the front is given to lay itself out, since long messages are laid out away from the event thread. */
+    private static final int SETTLE_MS = 350;
+
+    private String screenshot(JsonValue arguments) {
+        JsonValue given = arguments == null ? JsonValue.parse("{}") : arguments;
+        only(given, "tool", "repeaterTabId", "window", "id", "scale", "saveTo", "includeImage");
+        String tool = optionalText(given, "tool"), saveTo = optionalText(given, "saveTo");
+        Integer tabId = optionalInteger(given, "repeaterTabId");
+        JsonValue scaleValue = given.get("scale");
+        double scale = scaleValue == null ? 1 : scaleValue.isNumber() ? Double.parseDouble(scaleValue.raw()) : -1;
+        if (!(scale >= 0.25 && scale <= 3) || tool != null && tabId != null && !tool.equalsIgnoreCase("repeater")) throw new IllegalArgumentException();
+        boolean include = !Boolean.FALSE.equals(flag(given, "includeImage"));
+        java.nio.file.Path file = saveTo == null ? null : pictureFile(saveTo);
+        if (tool != null) ui.openTool(tool);
+        if (tabId != null) {
+            ui.openTool("repeater");
+            tab(tabId);
+            inRepeater(c -> c.select(tabId));
+        }
+        if (tool != null || tabId != null) {
+            try { Thread.sleep(SETTLE_MS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        var picture = ui.picture(optionalInteger(given, "window"), optionalInteger(given, "id"), scale);
+        byte[] png;
+        try {
+            var out = new java.io.ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(picture.image(), "png", out);
+            png = out.toByteArray();
+            if (file != null) {
+                java.nio.file.Files.createDirectories(file.getParent());
+                java.nio.file.Files.write(file, png, java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);
+            }
+        } catch (java.nio.file.FileAlreadyExistsException e) {
+            return toolError("There is already a file at " + file + ". Give another name.");
+        } catch (IOException e) {
+            return toolError("The picture could not be written: " + e.getMessage());
+        }
+        String about = "{\"window\":" + Json.quote(picture.window()) + ",\"width\":" + picture.width() + ",\"height\":" + picture.height()
+                + ",\"scale\":" + scale + (file == null ? "" : ",\"savedTo\":" + Json.quote(file.toString())) + "}";
+        // No structuredContent here: a client that prefers it would drop the picture.
+        return "{\"content\":[" + (include ? "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\""
+                + Base64.getEncoder().encodeToString(png) + "\"}," : "") + "{\"type\":\"text\",\"text\":" + Json.quote(about) + "}]}";
+    }
+
+    private static java.nio.file.Path pictureFile(String name) {
+        java.nio.file.Path file;
+        try { file = java.nio.file.Path.of(name).normalize(); }
+        catch (java.nio.file.InvalidPathException e) { throw new IllegalArgumentException(); }
+        if (!file.isAbsolute() || !name.toLowerCase(java.util.Locale.ROOT).endsWith(".png"))
+            throw new UiControl.Refused("saveTo takes an absolute path that ends in .png.");
+        if (java.nio.file.Files.exists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            throw new UiControl.Refused("There is already a file at " + file + ". Give another name.");
+        return file;
+    }
+
+    private String openTool(JsonValue arguments) {
+        only(arguments, "name");
+        String name = optionalText(arguments, "name");
+        if (name == null) throw new IllegalArgumentException();
+        ui.openTool(name);
+        return toolResult("{\"tool\":" + Json.quote(name.toLowerCase(java.util.Locale.ROOT)) + "}");
+    }
+
+    private String uiSnapshot(JsonValue arguments) {
+        if (arguments != null) only(arguments, "window", "labels");
+        return toolResult(ui.snapshot(optionalInteger(arguments, "window"), Boolean.TRUE.equals(flag(arguments, "labels"))));
+    }
+
+    private String uiClick(JsonValue arguments) {
+        only(arguments, "id", "window", "x", "y", "button", "clicks", "modifiers");
+        String button = optionalText(arguments, "button");
+        int clicks = integer(arguments, "clicks", 1), mask = 0;
+        if (button == null) button = "left";
+        if (!Set.of("left", "right", "middle").contains(button) || clicks < 1 || clicks > 3) throw new IllegalArgumentException();
+        JsonValue modifiers = arguments.get("modifiers");
+        if (modifiers != null && !modifiers.isArray()) throw new IllegalArgumentException();
+        if (modifiers != null) for (JsonValue m : modifiers.asArray()) mask |= switch (String.valueOf(string(m))) {
+            case "shift" -> java.awt.event.InputEvent.SHIFT_DOWN_MASK;
+            case "ctrl" -> java.awt.event.InputEvent.CTRL_DOWN_MASK;
+            case "alt" -> java.awt.event.InputEvent.ALT_DOWN_MASK;
+            case "meta" -> java.awt.event.InputEvent.META_DOWN_MASK;
+            default -> throw new IllegalArgumentException();
+        };
+        String what = ui.click(optionalInteger(arguments, "window"), optionalInteger(arguments, "id"), optionalInteger(arguments, "x"),
+                optionalInteger(arguments, "y"), button, clicks, mask);
+        return toolResult("{\"clicked\":" + Json.quote(what) + "}");
+    }
+
+    private String uiSet(JsonValue arguments) {
+        only(arguments, "id", "text", "selected", "index");
+        Integer id = optionalInteger(arguments, "id");
+        if (id == null || arguments.keys().size() != 2) throw new IllegalArgumentException();
+        ui.set(id, optionalText(arguments, "text"), flag(arguments, "selected"), optionalInteger(arguments, "index"));
+        return toolResult("{\"set\":" + id + "}");
+    }
+
+    private String uiType(JsonValue arguments) {
+        only(arguments, "id", "text");
+        String text = optionalText(arguments, "text");
+        if (text == null) throw new IllegalArgumentException();
+        ui.type(optionalInteger(arguments, "id"), text);
+        return toolResult("{\"typed\":" + text.length() + "}");
+    }
+
+    private String uiKey(JsonValue arguments) {
+        only(arguments, "id", "key");
+        String key = optionalText(arguments, "key");
+        if (key == null || key.isBlank()) throw new IllegalArgumentException();
+        ui.key(optionalInteger(arguments, "id"), key);
+        return toolResult("{\"pressed\":" + Json.quote(key) + "}");
+    }
+
+    private String uiScroll(JsonValue arguments) {
+        only(arguments, "id", "window", "x", "y", "notches");
+        int notches = integer(arguments, "notches", 0);
+        if (notches == 0 || Math.abs(notches) > 100) throw new IllegalArgumentException();
+        ui.scroll(optionalInteger(arguments, "window"), optionalInteger(arguments, "id"), optionalInteger(arguments, "x"), optionalInteger(arguments, "y"), notches);
+        return toolResult("{\"scrolled\":" + notches + "}");
+    }
+
+    private String uiMenu(JsonValue arguments) {
+        only(arguments, "path");
+        JsonValue path = arguments.get("path");
+        if (path == null || !path.isArray() || path.asArray().isEmpty() || path.asArray().stream().anyMatch(p -> !p.isString())) throw new IllegalArgumentException();
+        ui.menu(path.asArray().stream().map(JsonValue::asString).toList());
+        return toolResult("{\"chosen\":" + path.raw() + "}");
+    }
+
+    // ---- arguments ----
+
+    private static void only(JsonValue arguments, String... allowed) {
+        if (arguments == null || !Set.of(allowed).containsAll(arguments.keys())) throw new IllegalArgumentException();
+    }
+
+    private static Boolean flag(JsonValue arguments, String field) { return arguments == null ? null : optionalBoolean(arguments, field); }
+
+    private static Integer optionalInteger(JsonValue arguments, String field) {
+        return arguments == null || arguments.get(field) == null ? null : Integer.valueOf(integer(arguments, field, 0));
+    }
+
+    private static String optionalText(JsonValue arguments, String field) {
+        JsonValue value = arguments == null ? null : arguments.get(field);
+        if (value == null) return null;
+        if (!value.isString()) throw new IllegalArgumentException();
+        return value.asString();
+    }
+
+    /** The arguments without these fields. */
+    private static JsonValue without(JsonValue arguments, String... fields) {
+        if (arguments == null) return null;
+        var kept = new java.util.StringJoiner(",", "{", "}");
+        for (String key : arguments.keys()) if (!Set.of(fields).contains(key)) kept.add(Json.quote(key) + ":" + arguments.get(key).raw());
+        return JsonValue.parse(kept.toString());
+    }
+
     private static String toolResult(String json) {
         return "{\"content\":[{\"type\":\"text\",\"text\":" + Json.quote(json) + "}],\"structuredContent\":" + json + "}";
     }
 
     private static String toolError(String message) {
-        return "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"" + message + "\"}]}";
+        return "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":" + Json.quote(message) + "}]}";
     }
 
     private static String error(String id, int code, String message) {

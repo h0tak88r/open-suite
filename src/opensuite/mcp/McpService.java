@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Runs the MCP server as the settings and the agents say: on 127.0.0.1 only, while "Run the MCP server for agents" is ticked and
  * there is at least one agent to serve. A call that would change something in Open Suite is asked about first, in a window the
- * person answers; with no one to ask, it is refused.
+ * person answers; with no one to ask, it is refused. An agent given full control in the Agents tab is not asked about.
  */
 public final class McpService {
     /** Settings > AI > MCP server: whether the server runs while there is an agent. */
@@ -114,6 +114,7 @@ public final class McpService {
             shown.setEditable(false);
             shown.setLineWrap(true);
             shown.setCaretPosition(0);
+            shown.putClientProperty(UiControl.OFF_LIMITS, Boolean.TRUE);   // no agent answers this question, for itself or another
             int chosen = JOptionPane.showOptionDialog(null, new JScrollPane(shown),
                     "Agent request", JOptionPane.DEFAULT_OPTION, JOptionPane.QUESTION_MESSAGE, null, choices, choices[0]);
             answer.set(chosen == 1 ? 0 : 1);
