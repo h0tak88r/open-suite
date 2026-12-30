@@ -35,7 +35,7 @@ final class UiControl {
     /** Set on a component whose window, or on a part of one, that no agent may work. */
     static final String OFF_LIMITS = "opensuite.mcp.offLimits";
     /** Set on a component that shows an agent's token: its window is neither read nor pictured, or one agent could take another's place. */
-    static final String SECRET = "opensuite.mcp.secret";
+    static final String SECRET = opensuite.session.AccountDialog.HIDDEN_FROM_AGENTS;
     /** How long a step on the event thread may take before the answer goes back without it, as when it opened a window that waits. */
     private static final int STEP_MS = 5000;
     /** The most parts of a window listed at once. */
@@ -50,7 +50,13 @@ final class UiControl {
     private final Map<Component, Integer> ids = new WeakHashMap<>();
     private int lastId;
 
-    UiControl(SuiteContext context) { this.context = context; }
+    /** Takes the test accounts' logins out of what is read from the window. */
+    private final java.util.function.UnaryOperator<String> hide;
+
+    UiControl(SuiteContext context, java.util.function.UnaryOperator<String> hide) {
+        this.context = context;
+        this.hide = hide;
+    }
 
     // ---- the event thread ----
 
@@ -174,7 +180,7 @@ final class UiControl {
     }
 
     private static void mayRead(Window w) {
-        if (w != null && rootOf(w) != null && holds(rootOf(w), SECRET)) throw new Refused("That window shows an agent's token, which is for the person only.");
+        if (w != null && rootOf(w) != null && holds(rootOf(w), SECRET)) throw new Refused("That window shows an agent's token or an account's login, which is for the person only.");
     }
 
     /** Refuse a step on something no agent may work, something off, or something behind a dialog that waits. */
@@ -359,7 +365,7 @@ final class UiControl {
     }
 
     /** The rows of a table that are in sight, as text, each with its number. */
-    private static String shownRows(JTable t) {
+    private String shownRows(JTable t) {
         Rectangle seen = t.getVisibleRect();
         int first = Math.max(0, t.rowAtPoint(seen.getLocation())), last = t.rowAtPoint(new Point(seen.x, seen.y + seen.height - 1));
         if (last < 0) last = t.getRowCount() - 1;
@@ -378,13 +384,17 @@ final class UiControl {
     private static String text(String s) { return s == null || s.isEmpty() ? "" : ",\"text\":" + Json.quote(s); }
 
     /** The first of a text part's text: a whole response is read with its own tools. */
-    private static String beginning(JTextComponent t) {
+    private String beginning(JTextComponent t) {
         int length = t.getDocument().getLength();
-        try { return t.getText(0, Math.min(200, length)) + (length > 200 ? "..." : ""); }
+        try { return cut(t.getText(0, Math.min(20_000, length)), 200); }
         catch (javax.swing.text.BadLocationException e) { return ""; }
     }
 
-    private static String cut(String s, int most) { return s == null ? "" : s.length() <= most ? s : s.substring(0, most) + "..."; }
+    /** Shortened; a test account's login is taken out first, as it is no longer found once it is cut. */
+    private String cut(String text, int most) {
+        String s = text == null ? "" : hide.apply(text);
+        return s.length() <= most ? s : s.substring(0, most) + "...";
+    }
 
     // ---- working a part ----
 
@@ -618,7 +628,7 @@ final class UiControl {
 
     private static String plain(String s) { return s == null ? "" : s.replace("...", "").replace("\u2026", "").strip().toLowerCase(Locale.ROOT); }
 
-    private static String name(Component c) {
+    private String name(Component c) {
         String s = c instanceof AbstractButton b ? b.getText() : c instanceof JLabel l ? l.getText() : null;
         if ((s == null || s.isBlank()) && c instanceof JComponent jc) s = jc.getToolTipText();
         String type = c.getClass().getSimpleName();

@@ -23,7 +23,7 @@ Open Suite is a shell that hosts independent tools around one shared context. Tr
 | **Repeater** | Edit and reissue a request in numbered tabs; group tabs and send a group in sequence or in parallel to test race conditions. |
 | **Collaborator** | Out-of-band interaction capture for blind vulnerabilities. |
 | **Organizer** | Stash and annotate interesting requests for later. |
-| **Agents** | Let AI tools on this computer, such as Claude Code and Codex, use Open Suite through MCP. Each is an agent with its own token, a switch that pauses it and a record of every call it makes; a call that changes something is asked about first. The server is set up under Settings > AI. |
+| **Agents** | Let AI tools on this computer, such as Claude Code and Codex, use Open Suite through MCP. Each is an agent with its own token, a switch that pauses it and a record of every call it makes; a call that changes something is asked about first. An agent can open, read, change and send Repeater tabs, and the question shows the request each time. It can compare two responses and be told only what differs, add notes and a colour to a history entry, and save it to Organizer. With **test accounts** saved (right-click a request in the history, **Save login as test account**, or **Settings > Sessions**), it can send one request as each account and logged out to check who is allowed what; a login goes only to its own site, and the agent is shown a label in place of its value. The server is set up under Settings > AI. |
 | **Locator** | Search the project's traffic for text, or for the comments, scripts, references and parameters in it. |
 | **Sequencer** | Token randomness analysis with entropy tests. |
 | **Decoder** | Chained encode, decode and hash transforms. |

@@ -1514,7 +1514,7 @@ public class RepeaterTool implements ToolModule {
                 boolean front = tabs.getSelectedComponent() == c;
                 if (c instanceof RepeaterTab t) {
                     out.add(new TabInfo(idOf(c), title, group, false, front, t.service(), (HttpMode) t.modeCombo.getSelectedItem(),
-                            t.reqEditor.message(), t.respEditor.message(), t.statusText(), t.sending(), t.history.size()));
+                            t.reqEditor.message().copy(), t.respEditor.message(), t.statusText(), t.sending(), t.history.size()));
                 } else if (c instanceof WebSocketTab w) {
                     out.add(new TabInfo(idOf(c), title, group, true, front, null, null, null, null, w.url(), false, 0));
                 }

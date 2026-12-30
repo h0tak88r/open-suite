@@ -31,6 +31,8 @@ public final class RunTests {
         opensuite.ui.Theme.install();
         opensuite.mcp.McpServerTest.run();
         new opensuite.mcp.McpAgentsTest().run();
+        new opensuite.mcp.McpRepeaterTest().run();
+        new opensuite.mcp.McpAccountsTest().run();
         new opensuite.mcp.McpControlTest().run();
 
         new opensuite.core.ClipboardHistoryTest().run();
@@ -148,6 +150,7 @@ public final class RunTests {
         new opensuite.engine.YamlFuzzTest().run();
         new opensuite.decoder.TransformFuzzTest().run();
         new opensuite.proxy.ResponseFramingTest().run();
+        new opensuite.proxy.ClientGoneTest().run();
         new opensuite.proxy.PlainKeepAliveTest().run();
         new opensuite.proxy.RespondFirstTest().run();
         new opensuite.proxy.ProxySoakTest().run();
@@ -373,6 +376,12 @@ public final class RunTests {
         new opensuite.dashboard.NewScanProblemTest().run();
         new opensuite.target.TargetIssuesTest().run();
         new opensuite.ui.RequestTableMenuTest().run();
+        new opensuite.logger.LoggerBatchTest().run();
+        new opensuite.dashboard.ScanLogTrimTest().run();
+        new opensuite.ui.LineGutterTest().run();
+        new opensuite.engine.DrainBudgetTest().run();
+        new opensuite.engine.SharedHistoryTest().run();
+        new opensuite.dashboard.DashboardRefreshTest().run();
         new opensuite.core.NetworkConfigTest().run();
         new opensuite.core.DnsCacheTest().run();
         new opensuite.core.PlatformAuthTest().run();

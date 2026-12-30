@@ -102,6 +102,60 @@ public final class SiteMapContentsFilterTest {
             } catch (Exception e) { throw new RuntimeException(e); }
         });
         newTrafficKeepsTheChosenItem();
+        newTrafficDoesNotRedrawTheChosenItem();
+    }
+
+    void newTrafficDoesNotRedrawTheChosenItem() {
+        Harness.test("new traffic under the chosen node does not draw the chosen item again; an update of that item does", () -> {
+            try {
+                SuiteContext ctx = new SuiteContext();
+                TargetTool target = new TargetTool();
+                target.init(ctx);
+                JComponent[] map = new JComponent[1];
+                SwingUtilities.invokeAndWait(() -> {
+                    for (ToolModule.Tab t : target.tabs()) if (t.title().equals("Site map")) map[0] = t.component();
+                });
+                List<LogEntry> entries = new ArrayList<>();
+                LogEntry chosen = entry("a.test", "/b", "302 Found");
+                entries.add(entry("a.test", "/a", "302 Found"));
+                entries.add(chosen);
+                ctx.siteMapReloaded(entries);
+                SwingUtilities.invokeAndWait(() -> {
+                    JTree tree = all(map[0], JTree.class).get(0);
+                    for (int r = 0; r < tree.getRowCount(); r++)
+                        if (tree.getPathForRow(r).getLastPathComponent().toString().contains("a.test")) tree.setSelectionRow(r);
+                    JTable items = itemsOf(map[0]);
+                    for (int r = 0; r < items.getRowCount(); r++)
+                        if ("/b".equals(items.getValueAt(r, 2))) items.setRowSelectionInterval(r, r);
+                });
+                for (int i = 0; i < 4; i++) { SwingUtilities.invokeAndWait(() -> { }); Thread.sleep(150); }
+                // Every time the viewer is drawn afresh it is handed a new copy of the request.
+                Object[] first = {null};
+                SwingUtilities.invokeAndWait(() -> first[0] = all(map[0], opensuite.ui.MessagePair.class).get(0).request().message());
+                Object[] now = {null};
+                for (int round = 0; round < 5; round++) {
+                    for (String p : new String[]{"/c" + round, "/d" + round}) { LogEntry e = entry("a.test", p, "200 OK"); ctx.store().add(e); ctx.siteMapChanged(e); }
+                    for (int i = 0; i < 3; i++) { SwingUtilities.invokeAndWait(() -> { }); Thread.sleep(150); }
+                }
+                String[] shown = {null};
+                int[] rows = {0};
+                SwingUtilities.invokeAndWait(() -> {
+                    opensuite.ui.MessagePair pair = all(map[0], opensuite.ui.MessagePair.class).get(0);
+                    shown[0] = pair.request().message() == null ? null : pair.request().message().path();
+                    now[0] = pair.request().message();
+                    rows[0] = itemsOf(map[0]).getRowCount();
+                });
+                Expect.equal(rows[0], 12, "the new items are listed");
+                Expect.equal(chosenPath(map[0]), "/b", "the chosen item stays chosen");
+                Expect.equal(shown[0], "/b", "and its request is the one shown");
+                Expect.isTrue(now[0] == first[0], "and it was not drawn again for traffic to other pages");
+                // The chosen exchange itself comes in again (its answer arrived later, say): it is drawn afresh.
+                ctx.siteMapChanged(chosen);
+                for (int i = 0; i < 3; i++) { SwingUtilities.invokeAndWait(() -> { }); Thread.sleep(150); }
+                SwingUtilities.invokeAndWait(() -> now[0] = all(map[0], opensuite.ui.MessagePair.class).get(0).request().message());
+                Expect.isTrue(now[0] != first[0], "an update of the chosen item is drawn");
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
     }
 
     /** The table of a node's contents. */

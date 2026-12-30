@@ -332,6 +332,44 @@ public final class McpControlTest {
             }
         });
 
+        test("full control sends as test accounts unasked, and the window shows no login", () -> {
+            if (GraphicsEnvironment.isHeadless()) return;
+            JFrame[] frame = new JFrame[1];
+            try (Bench b = new Bench(true); FakeOrigin origin = new FakeOrigin()) {
+                String secret = "0123456789".repeat(30);
+                b.ctx.sessions().saveLogin(opensuite.session.AccountLogin.at("A", "http://127.0.0.1:" + origin.port(), java.util.Map.of("Cookie", "sid=" + secret)));
+                JsonValue r = b.ok("send_as_accounts", "{\"accounts\":[\"A\"]," + draft(origin.port(), "/echo/a", "").substring(1));
+                Expect.isTrue(r.get("results").asArray().size() == 2 && r.get("results").at(0).get("status").asInt() == 200, r.raw());
+                Expect.isTrue(origin.seen.size() == 2 && b.asked.isEmpty(), "sent twice and nobody asked");
+                edt(() -> {
+                    frame[0] = new JFrame("Bench");
+                    frame[0].setLayout(new FlowLayout());
+                    frame[0].add(new JLabel("sid=" + secret));
+                    frame[0].add(new JTextArea("sid=" + secret, 3, 20));
+                    frame[0].add(new JScrollPane(new JTable(new Object[][] {{ "sid", secret }}, new Object[] { "Name", "Value" })));
+                    frame[0].setSize(640, 480);
+                    frame[0].setVisible(true);
+                    b.ctx.setFrame(frame[0]);
+                });
+                String seen = b.ok("ui_snapshot", "{\"labels\":true}").raw();
+                Expect.isTrue(!seen.contains("0123456789") && seen.contains("[login of A: cookie sid]"), "no part of it, however short it is cut: " + seen);
+                SwingUtilities.invokeLater(() -> opensuite.session.AccountDialog.save(frame[0], b.ctx.sessions(), new opensuite.core.HttpService("a.test", 443, true),
+                        new opensuite.core.HttpMessage("GET / HTTP/1.1\r\nHost: a.test\r\nCookie: sid=not-saved-yet-0123\r\n\r\n".getBytes())));
+                String hidden = "";
+                for (int i = 0; i < 50 && hidden.isEmpty(); i++) {
+                    Thread.sleep(100);
+                    JsonValue x = b.raw("ui_snapshot", "{}");
+                    Expect.isFalse(x.raw().contains("not-saved-yet"), "the account window is not read");
+                    if (x.get("isError") != null) hidden = x.raw();
+                }
+                Expect.isTrue(hidden.contains("login"), "and says why: " + hidden);
+                b.refused("take_screenshot", "{}");
+                edt(() -> { for (Window w : Window.getWindows()) if (w instanceof JDialog d && "Test account".equals(d.getTitle())) d.dispose(); });
+            } finally {
+                edt(() -> { if (frame[0] != null) frame[0].dispose(); });
+            }
+        });
+
         test("no agent can work the Agents tab or answer the question about an agent, full control or not", () -> {
             if (GraphicsEnvironment.isHeadless()) return;
             JFrame[] frame = new JFrame[1];

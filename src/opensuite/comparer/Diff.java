@@ -57,6 +57,14 @@ public final class Diff {
         return blocks;
     }
 
+    /** Compared line by line, which keeps what stands around a change; by words when both sides are one line. */
+    public static List<Block> lines(byte[] a, byte[] b) {
+        String[] left = splitLines(Bytes.str(a)), right = splitLines(Bytes.str(b));
+        if (left.length <= 1 && right.length <= 1) return compare(a, b, true);
+        List<Block> blocks = tokenDiff(left, right);
+        return blocks != null ? blocks : coarse(Bytes.str(a), Bytes.str(b));
+    }
+
     public static int differences(List<Block> blocks) {
         int n = 0;
         for (Block b : blocks) if (b.kind() != Kind.SAME) n++;

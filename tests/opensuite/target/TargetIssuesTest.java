@@ -30,6 +30,16 @@ public final class TargetIssuesTest {
         return n;
     }
 
+    private static String path(java.util.Random r, String[] parts) {
+        StringBuilder b = new StringBuilder();
+        for (int k = 1 + r.nextInt(4); k > 0; k--) {
+            String part = parts[r.nextInt(parts.length)];
+            if (part.startsWith("?")) { b.append(part); break; }
+            b.append('/').append(part);
+        }
+        return b.toString();
+    }
+
     /** Let what the window was handed, and what that in turn hands it, run. */
     private static void settle() throws Exception {
         for (int i = 0; i < 4; i++) { javax.swing.SwingUtilities.invokeAndWait(() -> { }); Thread.sleep(150); }
@@ -48,6 +58,28 @@ public final class TargetIssuesTest {
     public void run() {
         Harness.suite("the Target tab's issues");
 
+        Harness.test("the site map's answer to 'any finding under here?' from the findings' addresses is the same as asking each finding", () -> {
+            java.util.Random r = new java.util.Random(5);
+            String[] parts = {"a", "b", "api", "v1", "x.php", "?q=1", "?q=/x", "c d", ""};
+            HttpService shop = HttpService.of("shop.test", 443, true), other = HttpService.of("shop.test", 80, false);
+            for (int round = 0; round < 300; round++) {
+                java.util.List<Issue> issues = new java.util.ArrayList<>();
+                for (int k = r.nextInt(6); k > 0; k--) {
+                    Issue i = issue("t" + k, r.nextInt(5) == 0 ? other : shop, path(r, parts), "Scan");
+                    for (int m = r.nextInt(3); m > 0; m--) i.addLocation(path(r, parts), r.nextBoolean() ? "" : "p");
+                    issues.add(i);
+                }
+                TargetTool.Addresses index = new TargetTool.Addresses(shop, issues);
+                for (int k = 0; k < 20; k++) {
+                    String p = r.nextInt(8) == 0 ? null : path(r, parts) + (r.nextInt(3) == 0 ? "/" : "");
+                    SiteMap.Node n = node(shop, p);
+                    boolean asked = false;
+                    for (Issue i : issues) asked |= TargetTool.issueUnder(i, n);
+                    Expect.equal(index.under(n), asked, "round " + round + ", " + (n.folder ? "folder " : "page ") + n.path + " over " + issues.stream().map(i -> i.service().port() + i.path() + i.locations()).toList());
+                }
+            }
+        });
+
         Harness.test("an issue found at several addresses shows under each of them, not only where it was seen first", () -> {
             HttpService shop = HttpService.of("shop.test", 443, true);
             Issue header = issue("Content Security Policy (CSP) Header Not Set", shop, "/", "Live audit");
@@ -59,6 +91,46 @@ public final class TargetIssuesTest {
             Expect.isTrue(TargetTool.issueUnder(header, node(shop, "/api/")), "under a folder above a later address");
             Expect.isTrue(TargetTool.issueUnder(header, node(shop, "/account/settings")), "under a later address that came with a parameter");
             Expect.isFalse(TargetTool.issueUnder(header, node(shop, "/other")), "not under an address it was never found at");
+        });
+
+        Harness.test("a not-found page the filter hides comes into view when a finding is raised there later", () -> {
+            try {
+                SuiteContext ctx = new SuiteContext();
+                TargetTool target = new TargetTool();
+                javax.swing.SwingUtilities.invokeAndWait(() -> { opensuite.ui.Theme.install(); target.init(ctx); target.tabs(); });
+                HttpService shop = HttpService.of("shop.test", 80, false);
+                java.util.function.Consumer<String[]> visit = r -> {
+                    opensuite.core.LogEntry e = new opensuite.core.LogEntry("proxy", shop, new opensuite.core.HttpMessage(
+                            ("GET " + r[0] + " HTTP/1.1\r\nHost: shop.test\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)));
+                    e.setResponse(new opensuite.core.HttpMessage(("HTTP/1.1 " + r[1] + " X\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nhi").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)));
+                    ctx.store().add(e);
+                    ctx.siteMapChanged(e);
+                };
+                java.util.function.Supplier<java.util.List<String>> shown = () -> {
+                    java.util.List<String> out = new java.util.ArrayList<>();
+                    try {
+                        javax.swing.SwingUtilities.invokeAndWait(() -> { try {
+                            java.lang.reflect.Field tf = TargetTool.class.getDeclaredField("tree");
+                            tf.setAccessible(true);
+                            javax.swing.tree.DefaultMutableTreeNode host = hostRow((javax.swing.JTree) tf.get(target), "shop.test");
+                            for (int i = 0; i < host.getChildCount(); i++)
+                                out.add(((SiteMap.Node) ((javax.swing.tree.DefaultMutableTreeNode) host.getChildAt(i)).getUserObject()).label);
+                        } catch (ReflectiveOperationException x) { throw new RuntimeException(x); } });
+                    } catch (Exception x) { throw new RuntimeException(x); }
+                    return out;
+                };
+                ctx.addIssue(issue("Missing header", shop, "/", "Live audit"));
+                visit.accept(new String[]{"/", "200"});
+                visit.accept(new String[]{"/gone", "404"});
+                settle();
+                // Asked several times with no finding there: the page stays out of view.
+                for (String p : new String[]{"/a", "/b", "/c"}) { visit.accept(new String[]{p, "200"}); settle(); }
+                Expect.isFalse(shown.get().contains("gone"), "no finding there yet: the not-found page is hidden: " + shown.get());
+                ctx.addIssue(issue("Backup file", shop, "/gone", "Scan 1"));
+                visit.accept(new String[]{"/d", "200"});
+                settle();
+                Expect.isTrue(shown.get().contains("gone"), "with a finding there it is in view: " + shown.get());
+            } catch (Exception x) { throw new RuntimeException(String.valueOf(x.getCause() == null ? x : x.getCause().getMessage()), x); }
         });
 
         Harness.test("with the default filter, a page it hides stays in the tree greyed; a not-found page goes", () -> {
