@@ -23,7 +23,7 @@ import java.util.List;
 public final class McpRepeaterTest {
 
     /** A server with one agent, and what was asked about its calls. */
-    private static final class Bench implements AutoCloseable {
+    static final class Bench implements AutoCloseable {
         final SuiteContext ctx;
         final Agents agents;
         final Agents.Agent agent;

@@ -151,6 +151,9 @@ public class HistoryContextMenu {
         addK(record, "Add to existing issue", null, () -> addToIssue(first));
         menu.add(record);
 
+        if (single && opensuite.session.AccountLogin.in(first.request()))
+            addK(menu, "Save login as test account", null, () -> opensuite.session.AccountDialog.save(table, ctx.sessions(), first.service(), first.request()));
+
         menu.addSeparator();
         browserRows(menu, first);
 

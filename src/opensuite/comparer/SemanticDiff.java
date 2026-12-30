@@ -14,14 +14,14 @@ import java.util.Map;
  * path, the status, the headers, the cookies and the parameters. Order and spacing do not count; a part
  * that one has and the other has not does.
  */
-final class SemanticDiff {
+public final class SemanticDiff {
     private SemanticDiff() {}
 
     /** One part that differs; an empty side means the message does not have it. */
-    record Row(String part, String name, String left, String right) {}
+    public record Row(String part, String name, String left, String right) {}
 
     /** The differences between the two, or null when they are not both requests or both responses. */
-    static List<Row> compare(byte[] one, byte[] two) {
+    public static List<Row> compare(byte[] one, byte[] two) {
         HttpMessage a = new HttpMessage(one), b = new HttpMessage(two);
         if (a.startLine().isBlank() || b.startLine().isBlank() || a.isRequest() != b.isRequest()) return null;
         List<Row> rows = new ArrayList<>();

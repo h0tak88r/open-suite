@@ -44,6 +44,15 @@ final class McpContent {
         return new Body(wireBody, false);
     }
 
+    /** The body as its reader sees it, unpacked when it came compressed. */
+    static byte[] bytes(HttpMessage message) { return decodeBody(message).bytes(); }
+
+    /** The same body as text, or null when it is not text. */
+    static String text(HttpMessage message) {
+        Body body = decodeBody(message);
+        return decodedText(body.bytes(), textCharset(message, body.decoded()));
+    }
+
     private static Charset textCharset(HttpMessage message, boolean contentDecoded) {
         String encoding = message.header("Content-Encoding");
         if (!contentDecoded && encoding != null && !encoding.isBlank() && !"identity".equalsIgnoreCase(encoding.trim())) return null;

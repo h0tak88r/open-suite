@@ -27,6 +27,7 @@ public class SessionPanel extends SettingsPage {
     private final ItemModel itemModel = new ItemModel();
     private final ExtractionModel extractionModel = new ExtractionModel();
     private final CookieModel cookieModel = new CookieModel();
+    private final AccountModel accountModel = new AccountModel();
 
     /** The macro open in the macro editor, if one is. */
     private Macro editing;
@@ -82,6 +83,13 @@ public class SessionPanel extends SettingsPage {
                 () -> { sm.macros().clear(); macroModel.fireTableDataChanged(); },
                 underDescription(), buildMacros());
 
+        block("Test accounts", Kind.PROJECT,
+                "The logins of your own test accounts. An agent can send one request as each of them and logged out, to see who is allowed what, "
+              + "without being shown the values. Right-click a request in the history to save the login it was sent with. A login only ever goes to its own site, "
+              + "and is kept in the project file.",
+                () -> { for (AccountLogin l : sm.logins()) sm.removeLogin(l); },
+                underDescription(), buildAccounts());
+
         // Refresh when the manager's state changes from elsewhere, a project opened for instance.
         sm.addChangeListener(() -> SwingUtilities.invokeLater(this::refreshAll));
     }
@@ -92,6 +100,7 @@ public class SessionPanel extends SettingsPage {
         itemModel.fireTableDataChanged();
         extractionModel.fireTableDataChanged();
         cookieModel.refresh();
+        accountModel.refresh();
         ruleModel.fireTableDataChanged();
     }
 
@@ -99,7 +108,7 @@ public class SessionPanel extends SettingsPage {
 
     static String label(String tool) { return Character.toUpperCase(tool.charAt(0)) + tool.substring(1); }
 
-    /** The six buttons that stand beside a rule or macro table, 95px wide. */
+    /** The buttons that stand beside a rule, macro or account table, 95px wide. */
     private static JPanel sixButtons(JButton... buttons) {
         for (JButton b : buttons) Ui.sized(b, 95);
         Ui.wholeWords(buttons);
@@ -681,6 +690,24 @@ public class SessionPanel extends SettingsPage {
         return out;
     }
 
+    // ---------------- test accounts ----------------
+
+    private JComponent buildAccounts() {
+        JTable table = new JTable(accountModel);
+        Ui.styleTable(table);
+        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        Ui.exactWidths(table, 120, 239, 179);
+        accountModel.refresh();
+
+        JButton add = Ui.button("Add", "Add the login of a test account");
+        JButton edit = Ui.button("Edit", "Edit the selected login");
+        JButton remove = Ui.button("Remove", "Remove the selected login");
+        add.addActionListener(e -> AccountDialog.edit(this, sm, null));
+        edit.addActionListener(e -> { AccountLogin l = accountModel.at(table.getSelectedRow()); if (l != null) AccountDialog.edit(this, sm, l); });
+        remove.addActionListener(e -> { AccountLogin l = accountModel.at(table.getSelectedRow()); if (l != null) sm.removeLogin(l); });
+        return Sections.besideTable(sixButtons(add, edit, remove), Sections.withArrow(Ui.scroll(table), 540, Ui.buttonBlock(6).height));
+    }
+
     // ---------------- cookie jar ----------------
 
     private void openCookieJar() {
@@ -830,6 +857,20 @@ public class SessionPanel extends SettingsPage {
         @Override public Object getValueAt(int r, int c) {
             Cookie k = rows.get(r);
             return switch (c) { case 0 -> k.domain; case 1 -> k.name; case 2 -> k.value; case 3 -> k.path; default -> k.secure; };
+        }
+    }
+
+    private final class AccountModel extends AbstractTableModel {
+        private final String[] cols = {"Account", "Site", "Login headers"};
+        private List<AccountLogin> rows = java.util.List.of();
+        void refresh() { rows = sm.logins(); fireTableDataChanged(); }
+        AccountLogin at(int row) { return row < 0 || row >= rows.size() ? null : rows.get(row); }
+        @Override public int getRowCount() { return rows.size(); }
+        @Override public int getColumnCount() { return cols.length; }
+        @Override public String getColumnName(int c) { return cols[c]; }
+        @Override public Object getValueAt(int r, int c) {
+            AccountLogin l = rows.get(r);
+            return switch (c) { case 0 -> l.account(); case 1 -> l.site(); default -> String.join(", ", l.headers().keySet()); };
         }
     }
 }

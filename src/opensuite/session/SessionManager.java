@@ -26,6 +26,7 @@ public final class SessionManager implements SessionHook {
     private final CookieJar jar = new CookieJar();
     private final List<SessionRule> rules = new CopyOnWriteArrayList<>();
     private final List<Macro> macros = new CopyOnWriteArrayList<>();
+    private final List<AccountLogin> logins = new CopyOnWriteArrayList<>();
 
     public SessionManager(SuiteContext ctx) {
         this.ctx = ctx;
@@ -85,6 +86,38 @@ public final class SessionManager implements SessionHook {
     public CookieJar jar()          { return jar; }
     public List<SessionRule> rules(){ return rules; }
     public List<Macro> macros()     { return macros; }
+
+    /** The test accounts' logins: what a request is sent as an account with. No rule applies them; only a send that names the account does. */
+    public List<AccountLogin> logins() { return List.copyOf(logins); }
+
+    /** The login this account has at the site, or null; one for that very host is taken before one for every host below a domain. */
+    public AccountLogin login(String account, HttpService service) {
+        AccountLogin wide = null;
+        for (AccountLogin l : logins) {
+            if (!l.account().equals(account) || !l.covers(service)) continue;
+            if (!l.host().startsWith("*.")) return l;
+            wide = l;
+        }
+        return wide;
+    }
+
+    /** Keep a login in place of the one this account had at that site. */
+    public synchronized void saveLogin(AccountLogin login) {
+        int at = -1;
+        for (int i = 0; i < logins.size(); i++)
+            if (logins.get(i).account().equals(login.account()) && logins.get(i).site().equals(login.site())) at = i;
+        if (at < 0) logins.add(login); else logins.set(at, login);
+        loginsChanged();
+    }
+
+    public synchronized void removeLogin(AccountLogin login) {
+        if (logins.remove(login)) loginsChanged();
+    }
+
+    private void loginsChanged() {
+        if (ctx != null) ctx.touch();
+        fireChanged();
+    }
 
     private final List<Runnable> changeListeners = new CopyOnWriteArrayList<>();
     public void addChangeListener(Runnable r) { changeListeners.add(r); }
@@ -181,6 +214,8 @@ public final class SessionManager implements SessionHook {
         s.jar = jar.all();
         s.rules = new ArrayList<>(rules);
         s.macros = new ArrayList<>(macros);
+        s.logins = new ArrayList<>();
+        for (AccountLogin l : logins) s.logins.add(l.toMap());
         return s;
     }
 
@@ -192,6 +227,11 @@ public final class SessionManager implements SessionHook {
         if (s.rules != null) rules.addAll(s.rules);
         macros.clear();
         if (s.macros != null) macros.addAll(s.macros);
+        logins.clear();
+        if (s.logins != null) for (Map<String, String> m : s.logins) {
+            AccountLogin l = AccountLogin.fromMap(m);
+            if (l != null) logins.add(l);
+        }
     }
 
     public static final class State implements Serializable {
@@ -199,5 +239,7 @@ public final class SessionManager implements SessionHook {
         public List<Cookie> jar;
         public List<SessionRule> rules;
         public List<Macro> macros;
+        /** The accounts' logins, each as {@link AccountLogin#toMap} gives it; null in a project from before there were any. */
+        public ArrayList<java.util.LinkedHashMap<String, String>> logins;
     }
 }

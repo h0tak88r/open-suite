@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import opensuite.core.SuiteContext;
 import opensuite.core.JsonValue;
+import opensuite.session.AccountLogin;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -109,6 +110,36 @@ public final class McpServer implements AutoCloseable {
               "timeoutSeconds":{"type":"integer","minimum":1,"maximum":600,"default":60}},
              "required":["tabId"],"additionalProperties":false}
             """;
+    private static final String COMPARE_SCHEMA = """
+            {"type":"object","properties":{"first":{"type":"integer","minimum":1,"description":"History ID."},
+              "second":{"type":"integer","minimum":1,"description":"History ID."},
+              "maxChanges":{"type":"integer","minimum":1,"maximum":200,"default":30}},
+             "required":["first","second"],"additionalProperties":false}
+            """;
+    private static final String MARK_SCHEMA = """
+            {"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"History ID."},
+              "notes":{"type":"string","minLength":1,"maxLength":4000,"description":"Added under the notes already there."},
+              "highlight":{"type":"string","enum":[%s]},
+              "organizer":{"type":"boolean","description":"Save the request and response to Organizer, with the notes."}},
+             "required":["id"],"minProperties":2,"additionalProperties":false}
+            """.formatted(String.join(",", java.util.Arrays.stream(opensuite.ui.Theme.HIGHLIGHTS).map(c -> Json.quote(c[1])).toList()));
+    private static final String SAVE_ACCOUNT_SCHEMA = """
+            {"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":40},
+              "historyId":{"type":"integer","minimum":1,"description":"A request that was sent while logged in as this account."},
+              "headers":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20,
+               "description":"The names of the headers that make the login, when they are not the usual Cookie, Authorization and X-...-Token."}},
+             "required":["name","historyId"],"additionalProperties":false}
+            """;
+    private static final String SEND_AS_SCHEMA = """
+            {"type":"object","properties":{
+              "accounts":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10,"description":"Names from list_accounts. The others are compared with the first."},
+              "loggedOut":{"type":"boolean","default":true,"description":"Also send it with no login."},
+              "historyId":{"type":"integer","minimum":1},"tabId":{"type":"integer","minimum":1},
+              "content":{"type":"string"},"targetHostname":{"type":"string","minLength":1},
+              "targetPort":{"type":"integer","minimum":1,"maximum":65535},"usesHttps":{"type":"boolean"},
+              "maxChanges":{"type":"integer","minimum":1,"maximum":200,"default":10}},
+             "required":["accounts"],"additionalProperties":false}
+            """;
     private static final String EDITOR_CONTENT_SCHEMA = """
             {"type":"object","properties":{"text":{"type":"string"}},
              "required":["text"],"additionalProperties":false}
@@ -205,7 +236,12 @@ public final class McpServer implements AutoCloseable {
             new Tool("repeater_edit_tab", "Change a Repeater tab without sending it: its request, target, protocol or name.", REPEATER_EDIT_SCHEMA, false),
             new Tool("repeater_select_tab", "Open Repeater on this tab.", TAB_ID_SCHEMA, false),
             new Tool("repeater_close_tab", "Close a Repeater tab. The last one stays.", TAB_ID_SCHEMA, false),
-            new Tool("repeater_cancel", "Press Cancel in a Repeater tab whose request is still out.", TAB_ID_SCHEMA, false));
+            new Tool("repeater_cancel", "Press Cancel in a Repeater tab whose request is still out.", TAB_ID_SCHEMA, false),
+            new Tool("compare_responses", "Compare the responses of two history entries and return only what differs: status, body (by JSON field, or by line) and headers.", COMPARE_SCHEMA, true),
+            new Tool("mark_traffic", "Mark a history entry as evidence: add notes, set its colour, save it to Organizer.", MARK_SCHEMA, false),
+            new Tool("list_accounts", "List the saved test accounts and the sites each is logged in to. Their login values are never shown: where one stands in a message, [login of NAME: ...] is in its place, and a request that holds those words is sent with the value, to that account's site only.", EMPTY_SCHEMA, true),
+            new Tool("save_account", "Save the login a history entry was sent with as a test account's, for the site it went to. Saving it again replaces it, as after a new login.", SAVE_ACCOUNT_SCHEMA, false),
+            new Tool("send_as_accounts", "Send one request as each of several test accounts, and logged out, and return each status with what differs from the first account's response. The request is a history entry, a Repeater tab, or given as content with its target. Its own login headers are taken out first; a token in its path or body stays. It is sent in the order of the accounts, logged out last, so when it changes or deletes something, name the account that should not be able to first. Sends traffic to a real server.", SEND_AS_SCHEMA, false));
 
     private final HttpServer server;
     private final java.util.concurrent.ExecutorService workers;
@@ -241,7 +277,8 @@ public final class McpServer implements AutoCloseable {
 
     /** Whether a tool sends a request to a server outside Open Suite, as opposed to reading or changing what is held here. */
     public static boolean sends(String tool) {
-        return tool.equals("send_http1_request") || tool.equals("send_http2_request") || tool.equals("repeater_send");
+        return tool.equals("send_http1_request") || tool.equals("send_http2_request") || tool.equals("repeater_send")
+                || tool.equals("send_as_accounts");
     }
 
     public static List<String> toolSummaries() {
@@ -399,7 +436,9 @@ public final class McpServer implements AutoCloseable {
         return String.join(",", TOOLS.stream().filter(t -> agent.mayUse(t.name())).map(Tool::definition).toList());
     }
 
-    private String call(JsonValue params, Agents.Agent agent) {
+    private String call(JsonValue params, Agents.Agent agent) { return withoutLogins(answerTo(params, agent)); }
+
+    private String answerTo(JsonValue params, Agents.Agent agent) {
         JsonValue arguments = params == null ? null : params.get("arguments");
         if (arguments != null && !arguments.isObject()) return toolError("Expected an object for arguments.");
         String name = params == null ? null : string(params.get("name"));
@@ -416,13 +455,15 @@ public final class McpServer implements AutoCloseable {
         }
         // A tab is read before the person is asked, and only worked on after a yes while it still is as they were shown it.
         opensuite.core.RepeaterControl.TabInfo tab = null;
+        Step step = null;
         if (!definition.readOnly()) {
             String about;
             try {
                 if (opensToSend(name, arguments) && !agent.mayUse("repeater_send"))
                     throw new Refused("repeater_send is switched off for this agent in Open Suite, so a tab can only be opened without send.");
                 tab = askedTab(name, arguments);
-                about = tab == null ? detail(name, arguments) : aboutTab(name, arguments, tab);
+                step = step(name, arguments);
+                about = step != null ? step.about() : tab == null ? detail(name, arguments) : aboutTab(name, arguments, tab);
             } catch (Refused | IllegalArgumentException e) {
                 String why = e instanceof Refused ? e.getMessage() : "Invalid tool arguments.";
                 agents.record(agent, name, "Refused: " + why);
@@ -490,6 +531,9 @@ public final class McpServer implements AutoCloseable {
                 case "repeater_select_tab" -> repeaterStep(arguments, (c, id) -> { openRepeater(); return c.select(id); }, "selected");
                 case "repeater_close_tab" -> repeaterStep(arguments, opensuite.core.RepeaterControl::close, "closed");
                 case "repeater_cancel" -> repeaterStep(arguments, opensuite.core.RepeaterControl::cancel, "cancelled");
+                case "compare_responses" -> compareResponses(arguments);
+                case "list_accounts" -> listAccounts(arguments);
+                case "mark_traffic", "save_account", "send_as_accounts" -> step.run().get();
                 case "send_http1_request" -> sendRequest(http1Target(arguments), opensuite.core.HttpMode.HTTP_1);
                 case "send_http2_request" -> sendRequest(http2Target(arguments), opensuite.core.HttpMode.HTTP_2);
                 case "send_to_intruder" -> createDraft(arguments, "intruder");
@@ -647,7 +691,7 @@ public final class McpServer implements AutoCloseable {
         if (arguments == null || !arguments.keys().equals(Set.of("text")) || string(arguments.get("text")) == null) {
             throw new IllegalArgumentException();
         }
-        String text = arguments.get("text").asString();
+        String text = withLogins(arguments.get("text").asString(), null);   // an editor has no site of its own
         var write = new java.util.concurrent.FutureTask<String>(() -> {
             var editor = focusedMessageEditor();
             if (editor == null) return toolError("No focused HTTP message editor.");
@@ -950,7 +994,13 @@ public final class McpServer implements AutoCloseable {
                 {"id":%d,"tool":%s,"method":%s,"origin":%s,"path":%s,"status":%d,"responseBytes":%d,"time":%d}
                 """.formatted(entry.number(), Json.quote(entry.tool()), Json.quote(entry.method()),
                 Json.quote(service == null ? "" : service.url()), Json.quote(entry.requestPath()),
-                entry.status(), entry.responseLen(), entry.time().getTime()).strip();
+                entry.status(), entry.responseLen(), entry.time().getTime()).strip().replaceFirst("}$", java.util.regex.Matcher.quoteReplacement(marks(entry) + "}"));
+    }
+
+    /** An entry's notes and colour, when it has any. */
+    private static String marks(opensuite.core.LogEntry entry) {
+        return (entry.notes().isBlank() ? "" : ",\"notes\":" + Json.quote(entry.notes()))
+                + (entry.highlight().isBlank() ? "" : ",\"highlight\":" + Json.quote(entry.highlight()));
     }
 
     private static String webSocketRow(opensuite.core.WebSocketMessage frame) {
@@ -971,10 +1021,12 @@ public final class McpServer implements AutoCloseable {
 
     /** The request of a history entry, or null when there is none. */
     private Target historyTarget(int id) {
-        for (var entry : context.store().all()) {
-            if (entry.number() == id)
-                return entry.request() == null || entry.service() == null ? null : new Target(entry.service(), entry.request(), "History #" + id);
-        }
+        var entry = entry(id);
+        return entry == null || entry.request() == null || entry.service() == null ? null : new Target(entry.service(), entry.request(), "History #" + id);
+    }
+
+    private opensuite.core.LogEntry entry(int id) {
+        for (var entry : context.store().all()) if (entry.number() == id) return entry;
         return null;
     }
 
@@ -1011,8 +1063,8 @@ public final class McpServer implements AutoCloseable {
                 || host.chars().anyMatch(Character::isWhitespace)) {
             throw new IllegalArgumentException("Invalid target.");
         }
-        return new Target(new opensuite.core.HttpService(host, port, secure),
-                new opensuite.core.HttpMessage(content.getBytes(StandardCharsets.UTF_8)), caption);
+        var service = new opensuite.core.HttpService(host, port, secure);
+        return new Target(service, new opensuite.core.HttpMessage(withLogins(content, service).getBytes(StandardCharsets.UTF_8)), caption);
     }
 
     /** The most of a request shown to the person asked, in characters; the rest is counted, so nothing is hidden without saying so. */
@@ -1068,6 +1120,17 @@ public final class McpServer implements AutoCloseable {
 
     /** Send the request now, in the mode asked, and answer with what came back. The exchange is kept in the history. */
     private String sendRequest(Target t, opensuite.core.HttpMode mode) {
+        var got = exchange(t, mode, null);
+        var reply = shortened(got.response());
+        return toolResult("{\"historyId\":" + got.entry().number() + ",\"status\":" + got.response().statusCode()
+                + ",\"bodyTruncated\":" + (reply != got.response()) + ",\"response\":" + McpContent.message(reply) + "}");
+    }
+
+    /** A history entry and the response it was made with, whole: a project may keep less of a long one than came. */
+    private record Exchange(opensuite.core.LogEntry entry, opensuite.core.HttpMessage response) {}
+
+    /** One request sent as it is written, and kept in the history, noted with what is given. */
+    private Exchange exchange(Target t, opensuite.core.HttpMode mode, String notes) {
         var options = new opensuite.core.HttpClient.Options();
         options.mode = mode;
         options.followRedirects = false;
@@ -1075,23 +1138,15 @@ public final class McpServer implements AutoCloseable {
         // The person's stored logins for a host are theirs, not the agent's to spend.
         options.platformAuth = false;
         var result = new opensuite.core.HttpClient().send(t.service(), t.request(), options);
-        if (!result.ok()) {
-            String why = result.error.isEmpty() ? "no response" : result.error.replaceAll("[\"\\\\\\p{Cntrl}]", " ");
-            return toolError("The request failed: " + why);
-        }
+        if (!result.ok()) throw new Refused("The request failed: " + (result.error.isEmpty() ? "no response" : result.error.replaceAll("\\p{Cntrl}", " ")));
         var entry = new opensuite.core.LogEntry("mcp", t.service(), t.request());
         entry.setResponse(result.response);
         entry.setRemoteIp(result.remoteIp);
+        entry.setDurationMillis(result.millis);
+        entry.setNotes(notes);
         context.store().add(entry);
         context.siteMapChanged(entry);
-        var reply = result.response;
-        boolean cut = reply.body().length > MAX_REPLY_BODY;
-        if (cut) {
-            byte[] raw = reply.raw();
-            reply = new opensuite.core.HttpMessage(java.util.Arrays.copyOf(raw, reply.bodyOffset() + MAX_REPLY_BODY));
-        }
-        return toolResult("{\"historyId\":" + entry.number() + ",\"status\":" + result.response.statusCode()
-                + ",\"bodyTruncated\":" + cut + ",\"response\":" + McpContent.message(reply) + "}");
+        return new Exchange(entry, result.response);
     }
 
     private Target http2Target(JsonValue arguments) {
@@ -1139,7 +1194,7 @@ public final class McpServer implements AutoCloseable {
             raw.append(key).append(": ").append(value).append("\r\n");
         }
         raw.append("\r\n").append(body);
-        return new Target(service, new opensuite.core.HttpMessage(raw.toString().getBytes(StandardCharsets.UTF_8)), caption);
+        return new Target(service, new opensuite.core.HttpMessage(withLogins(raw.toString(), service).getBytes(StandardCharsets.UTF_8)), caption);
     }
 
     private static java.util.LinkedHashMap<String, String> stringMap(JsonValue value) {
@@ -1158,6 +1213,242 @@ public final class McpServer implements AutoCloseable {
         String fullName = pseudo.remove(":" + name);
         if (shortName != null && fullName != null) throw new IllegalArgumentException();
         return fullName != null ? fullName : shortName;
+    }
+
+    // ---- marks, and two answers compared ----
+
+    /** A changing call worked out before the person is asked: what they are shown, and what is then done, which is that and nothing else. */
+    private record Step(String about, java.util.function.Supplier<String> run) {}
+
+    private Step step(String tool, JsonValue arguments) {
+        return switch (tool) {
+            case "mark_traffic" -> mark(arguments);
+            case "save_account" -> saveAccount(arguments);
+            case "send_as_accounts" -> sendAs(arguments);
+            default -> null;
+        };
+    }
+
+    private String compareResponses(JsonValue arguments) {
+        only(arguments, "first", "second", "maxChanges");
+        int first = integer(arguments, "first", -1), second = integer(arguments, "second", -1), most = integer(arguments, "maxChanges", 30);
+        if (first < 1 || second < 1 || most < 1 || most > 200) throw new IllegalArgumentException();
+        var a = entry(first);
+        var b = entry(second);
+        if (a == null || b == null) return toolError("No HTTP history entry found for ID " + (a == null ? first : second) + ".");
+        var one = a.response();
+        var two = b.response();
+        if (one == null || two == null) return toolError("History entry " + (one == null ? first : second) + " has no response.");
+        boolean partial = a.bodyDropped() || a.bodyTruncated() || b.bodyDropped() || b.bodyTruncated();
+        return toolResult("{\"first\":" + size(first, one) + ",\"second\":" + size(second, two) + "," + McpChanges.of(one, two, this::withoutLogins).fields(most)
+                + (partial ? ",\"note\":\"The project did not keep the whole body of one of them.\"" : "") + "}");
+    }
+
+    private static String size(int id, opensuite.core.HttpMessage response) {
+        return "{\"historyId\":" + id + ",\"status\":" + response.statusCode() + ",\"bodyBytes\":" + McpContent.bytes(response).length + "}";
+    }
+
+    private Step mark(JsonValue arguments) {
+        only(arguments, "id", "notes", "highlight", "organizer");
+        int id = integer(arguments, "id", -1);
+        String notes = optionalText(arguments, "notes"), highlight = optionalText(arguments, "highlight");
+        boolean organizer = Boolean.TRUE.equals(flag(arguments, "organizer"));
+        if (id < 1 || notes != null && (notes.isBlank() || notes.length() > 4000) || notes == null && highlight == null && !organizer
+                || highlight != null && java.util.Arrays.stream(opensuite.ui.Theme.HIGHLIGHTS).noneMatch(c -> c[1].equals(highlight))) throw new IllegalArgumentException();
+        var entry = entry(id);
+        if (entry == null) throw new Refused("No HTTP history entry found for ID " + id + ".");
+        String about = "History entry " + id + ", " + entry.method() + " " + entry.url() + (highlight == null ? "" : "\nColour: " + highlight)
+                + (organizer ? "\nSaved to Organizer" : "") + (notes == null ? "" : "\nNotes: " + notes);
+        return new Step(about, () -> {
+            if (notes != null) entry.setNotes(entry.notes().isBlank() ? notes : entry.notes() + "\n" + notes);
+            if (highlight != null) entry.setHighlight(highlight.equals("none") ? "" : highlight);
+            context.store().updated(entry);
+            if (organizer) {
+                var request = entry.request();
+                var response = entry.response();
+                var item = new opensuite.organizer.OrganizerItem(entry.service(), request == null ? null : request.copy(), response == null ? null : response.copy(),
+                        "History #" + id, entry.tool(), entry.durationMillis());
+                item.notes = entry.notes();
+                context.organizer().add(item);
+                context.touch();
+            }
+            return toolResult("{\"id\":" + id + ",\"notes\":" + Json.quote(entry.notes()) + ",\"highlight\":" + Json.quote(entry.highlight()) + ",\"savedToOrganizer\":" + organizer + "}");
+        });
+    }
+
+    // ---- test accounts ----
+
+    private String listAccounts(JsonValue arguments) {
+        requireEmpty(arguments);
+        var byName = new java.util.LinkedHashMap<String, java.util.StringJoiner>();
+        for (var l : context.sessions().logins())
+            byName.computeIfAbsent(l.account(), k -> new java.util.StringJoiner(",")).add("{\"site\":" + Json.quote(l.site()) + ",\"headers\":["
+                    + String.join(",", l.headers().keySet().stream().map(Json::quote).toList()) + "],\"saved\":" + l.saved() + "}");
+        return toolResult("{\"accounts\":[" + String.join(",", byName.entrySet().stream()
+                .map(e -> "{\"name\":" + Json.quote(e.getKey()) + ",\"sites\":[" + e.getValue() + "]}").toList()) + "]}");
+    }
+
+    private Step saveAccount(JsonValue arguments) {
+        only(arguments, "name", "historyId", "headers");
+        String name = optionalText(arguments, "name");
+        int id = integer(arguments, "historyId", -1);
+        if (name == null || id < 1) throw new IllegalArgumentException();
+        Target t = historyTarget(id);
+        if (t == null) throw new Refused("No HTTP request found for this history ID.");
+        AccountLogin login;
+        try {
+            login = AccountLogin.of(name, t.service(), t.request(), arguments.get("headers") == null ? null : texts(arguments.get("headers")));
+        } catch (IllegalArgumentException e) {
+            throw new Refused(e.getMessage());
+        }
+        boolean replaces = context.sessions().logins().stream().anyMatch(l -> l.account().equals(login.account()) && l.site().equals(login.site()));
+        return new Step("The login of history entry " + id + " is saved as account " + Json.quote(login.account()) + " at " + login.site() + ": "
+                + String.join(", ", login.headers().keySet()) + (replaces ? "\nIt replaces the one saved for that account there." : ""), () -> {
+            context.sessions().saveLogin(login);
+            return toolResult("{\"name\":" + Json.quote(login.account()) + ",\"site\":" + Json.quote(login.site()) + ",\"headers\":["
+                    + String.join(",", login.headers().keySet().stream().map(Json::quote).toList()) + "],\"replaced\":" + replaces + "}");
+        });
+    }
+
+    /** One send of a request: as whom, and the request with that login in it. */
+    private record Turn(String as, opensuite.core.HttpMessage request) {}
+
+    private Step sendAs(JsonValue arguments) {
+        only(arguments, "accounts", "loggedOut", "historyId", "tabId", "content", "targetHostname", "targetPort", "usesHttps", "maxChanges");
+        int most = integer(arguments, "maxChanges", 10);
+        List<String> names = texts(arguments.get("accounts"));
+        if (names.isEmpty() || names.size() > 10 || most < 1 || most > 200 || Set.copyOf(names).size() != names.size()) throw new IllegalArgumentException();
+        boolean given = arguments.get("content") != null;
+        if ((given ? 1 : 0) + (arguments.get("historyId") != null ? 1 : 0) + (arguments.get("tabId") != null ? 1 : 0) != 1
+                || !given && (arguments.get("targetHostname") != null || arguments.get("targetPort") != null || arguments.get("usesHttps") != null))
+            throw new Refused("Give the request one way: historyId, tabId, or content with targetHostname, targetPort and usesHttps.");
+        Target t;
+        var mode = opensuite.core.HttpMode.HTTP_1;
+        if (given) {
+            t = http1Target(without(arguments, "accounts", "loggedOut", "maxChanges"));
+        } else if (arguments.get("tabId") != null) {
+            var tab = requestTab(integer(arguments, "tabId", -1));
+            t = new Target(tab.service(), tab.request(), tab.title());
+            mode = tab.mode();
+        } else {
+            t = historyTarget(integer(arguments, "historyId", -1));
+            if (t == null) throw new Refused("No HTTP request found for this history ID.");
+            if (t.request().startLine().endsWith("HTTP/2")) mode = opensuite.core.HttpMode.HTTP_2;
+            // What the browser had in its cache was one account's: with these, the others are answered "not modified".
+            var fresh = t.request().copy();
+            for (String h : List.of("If-None-Match", "If-Modified-Since")) if (fresh.header(h) != null) fresh.removeHeader(h);
+            t = new Target(t.service(), fresh, t.caption());
+        }
+        var taken = AccountLogin.headersAt(t.service(), context.sessions().logins());
+        List<Turn> turns = new java.util.ArrayList<>();
+        List<String> told = new java.util.ArrayList<>();
+        for (String name : names) {
+            var login = context.sessions().login(name, t.service());
+            if (login == null) throw new Refused("No login is saved for account " + name + " at " + t.service().url() + ". list_accounts shows what there is; save_account saves one from a request sent as that account.");
+            turns.add(new Turn(name, AccountLogin.as(login, t.request(), taken)));
+            told.add(name + " (" + String.join(", ", login.headers().keySet()) + ")");
+        }
+        if (!Boolean.FALSE.equals(flag(arguments, "loggedOut"))) {
+            turns.add(new Turn(null, AccountLogin.as(null, t.request(), taken)));
+            told.add("logged out");
+        }
+        var bare = AccountLogin.as(null, t.request(), taken);
+        var protocol = mode;
+        var service = t.service();
+        var left = loginLike(bare);
+        return new Step("Sent " + (turns.size() == 1 ? "once" : turns.size() + " times") + ", as: " + String.join(", ", told) + "\n" + describe(t.service(), bare),
+                () -> sendTurns(service, turns, protocol, taken, left, most));
+    }
+
+    /** Headers that by their name may also say who is asking, though no saved login has them. */
+    private static List<String> loginLike(opensuite.core.HttpMessage request) {
+        return request.headerLines().stream().filter(l -> l.indexOf(':') > 0).map(l -> l.substring(0, l.indexOf(':')).strip())
+                .filter(n -> n.matches("(?i).*(auth|token|session|jwt|csrf|xsrf|api-?key|secret|user-?id).*")).distinct().toList();
+    }
+
+    private String sendTurns(opensuite.core.HttpService service, List<Turn> turns, opensuite.core.HttpMode mode, Set<String> taken, List<String> left, int most) {
+        opensuite.core.HttpMessage first = null;
+        String firstAs = null;
+        var results = new java.util.StringJoiner(",");
+        for (Turn turn : turns) {
+            String as = "\"account\":" + (turn.as() == null ? "null" : Json.quote(turn.as())) + ",\"loggedOut\":" + (turn.as() == null);
+            Exchange got;
+            try {
+                got = exchange(new Target(service, turn.request(), null), mode, turn.as() == null ? "Sent logged out" : "Sent as " + turn.as());
+            } catch (Refused e) {
+                results.add("{" + as + ",\"error\":" + Json.quote(e.getMessage()) + "}");   // the others are still sent
+                continue;
+            }
+            var reply = got.response();
+            String location = reply.header("Location");
+            results.add("{" + as + ",\"historyId\":" + got.entry().number() + ",\"status\":" + reply.statusCode() + ",\"bodyBytes\":" + McpContent.bytes(reply).length
+                    + ",\"millis\":" + got.entry().durationMillis() + (location == null ? "" : ",\"location\":" + Json.quote(location))
+                    + (first == null ? "" : ",\"comparedWith\":" + firstAs + ",\"comparison\":{" + McpChanges.of(first, reply, this::withoutLogins).fields(most) + "}") + "}");
+            if (first == null) {
+                first = reply;
+                firstAs = turn.as() == null ? "\"logged out\"" : Json.quote(turn.as());
+            }
+        }
+        return toolResult("{\"target\":" + Json.quote(service.url()) + ",\"loginHeaders\":[" + String.join(",", taken.stream().map(Json::quote).toList())
+                + "]" + (left.isEmpty() ? "" : ",\"stillInRequest\":[" + String.join(",", left.stream().map(Json::quote).toList())
+                        + "],\"warning\":\"These headers went with every send and may be a login too. If so, save the account again and name them in headers.\"")
+                + ",\"results\":[" + results + "]}");
+    }
+
+    private static List<String> texts(JsonValue list) {
+        if (list == null || !list.isArray() || list.asArray().stream().anyMatch(v -> !v.isString() || v.asString().isBlank())) throw new IllegalArgumentException();
+        return list.asArray().stream().map(v -> v.asString().strip()).toList();
+    }
+
+    /** What an agent is answered, with the accounts' login values out of it: it works with the accounts, and has no need of what logs them in. */
+    private String withoutLogins(String answer) {
+        List<AccountLogin.Secret> secrets = new java.util.ArrayList<>();
+        for (var l : context.sessions().logins()) secrets.addAll(l.secrets());
+        secrets.sort(java.util.Comparator.comparingInt((AccountLogin.Secret x) -> x.value().length()).reversed());   // one may be part of another
+        String out = answer;
+        for (var secret : secrets) {
+            // As it stands in JSON, and in JSON that is itself a text in JSON.
+            String once = inJson(secret.value()), label = inJson(secret.label());
+            out = out.replace(inJson(once), inJson(label)).replace(once, label);
+        }
+        return out;
+    }
+
+    private static String inJson(String text) {
+        String quoted = Json.quote(text);
+        return quoted.substring(1, quoted.length() - 1);
+    }
+
+    private static final java.util.regex.Pattern LOGIN_WORDS = java.util.regex.Pattern.compile("\\[login of ([^\\]:]{1,40}): [^\\]\r\n]{1,200}]");
+
+    /** An agent's request with the values back where {@link #withoutLogins} put words for them; refused for any site that is not the account's. */
+    private String withLogins(String content, opensuite.core.HttpService service) {
+        var found = LOGIN_WORDS.matcher(content);
+        var out = new StringBuilder();
+        while (found.find()) {
+            String words = found.group(), account = found.group(1);
+            if (context.sessions().logins().stream().noneMatch(l -> l.account().equals(account))) continue;   // no words of ours
+            var login = service == null ? null : context.sessions().login(account, service);
+            String value = login == null ? null : login.secrets().stream().filter(x -> x.label().equals(words)).map(AccountLogin.Secret::value).findFirst().orElse(null);
+            if (value == null) throw new Refused("The request holds " + words + ", and that account has no such login saved for " + (service == null ? "this" : service.url()) + ".");
+            found.appendReplacement(out, java.util.regex.Matcher.quoteReplacement(value));
+        }
+        return found.appendTail(out).toString();
+    }
+
+    /** The request text of a call on a tab, with the login values it stands for. */
+    private String content(JsonValue arguments, opensuite.core.HttpService service) {
+        String text = optionalText(arguments, "content");
+        return text == null ? null : withLogins(text, service);
+    }
+
+    /** Refuse to point a request that carries a saved login at a site that login is not for. */
+    private void stays(opensuite.core.HttpMessage request, opensuite.core.HttpService service) {
+        String raw = opensuite.core.Bytes.str(request.raw());
+        var logins = context.sessions().logins();
+        for (var l : logins) for (var secret : l.secrets())
+            if (raw.contains(secret.value()) && logins.stream().noneMatch(o -> o.covers(service) && o.secrets().stream().anyMatch(x -> x.value().equals(secret.value()))))
+                throw new Refused("The request in that tab carries the login of account " + l.account() + ", which is not saved for " + service.url() + ". Give the request without it as content.");
     }
 
     // ---- Repeater's tabs ----
@@ -1226,11 +1517,11 @@ public final class McpServer implements AutoCloseable {
     }
 
     /** What a call does to a tab, for the person asked: which tab it is, and for a send or a change the request it will then hold. */
-    private static String aboutTab(String tool, JsonValue arguments, opensuite.core.RepeaterControl.TabInfo tab) {
+    private String aboutTab(String tool, JsonValue arguments, opensuite.core.RepeaterControl.TabInfo tab) {
         String which = "Repeater tab " + tab.id() + ", " + Json.quote(tab.title());
         boolean send = tool.equals("repeater_send");
         if (!send && !tool.equals("repeater_edit_tab")) return which;
-        Change change = send ? sendChange(arguments) : editChange(arguments, tab);
+        Change change = send ? sendChange(arguments, tab) : editChange(arguments, tab);
         return which + (send ? ", is sent:\n" : ", is changed and not sent. It will hold:\n")
                 + (change.title() == null ? "" : "Name: " + Json.quote(change.title()) + "\n")
                 + (change.mode() == null ? "" : "Protocol: " + change.mode() + "\n")
@@ -1241,13 +1532,13 @@ public final class McpServer implements AutoCloseable {
     /** What a call puts in a tab; null where the tab keeps what it has. */
     private record Change(opensuite.core.HttpService service, String content, opensuite.core.HttpMode mode, String title) {}
 
-    private static Change sendChange(JsonValue arguments) {
+    private Change sendChange(JsonValue arguments, opensuite.core.RepeaterControl.TabInfo tab) {
         only(arguments, "tabId", "content", "timeoutSeconds");
         timeout(arguments);
-        return new Change(null, optionalText(arguments, "content"), null, null);
+        return new Change(null, content(arguments, tab.service()), null, null);
     }
 
-    private static Change editChange(JsonValue arguments, opensuite.core.RepeaterControl.TabInfo tab) {
+    private Change editChange(JsonValue arguments, opensuite.core.RepeaterControl.TabInfo tab) {
         only(arguments, "tabId", "content", "targetHostname", "targetPort", "usesHttps", "mode", "tabName");
         if (arguments.keys().size() < 2) throw new IllegalArgumentException();
         String host = optionalText(arguments, "targetHostname"), mode = optionalText(arguments, "mode"), title = optionalText(arguments, "tabName");
@@ -1264,7 +1555,9 @@ public final class McpServer implements AutoCloseable {
             int to = port > 0 ? port : now.defaultPort() && tls != now.secure() ? (tls ? 443 : 80) : now.port();
             service = new opensuite.core.HttpService(host != null ? host : now.host(), to, tls);
         }
-        return new Change(service, optionalText(arguments, "content"), mode == null ? null : opensuite.core.HttpMode.valueOf(mode), title);
+        String content = content(arguments, service != null ? service : tab.service());
+        if (service != null && content == null) stays(tab.request(), service);
+        return new Change(service, content, mode == null ? null : opensuite.core.HttpMode.valueOf(mode), title);
     }
 
     /**
@@ -1317,7 +1610,7 @@ public final class McpServer implements AutoCloseable {
     }
 
     private String repeaterSend(JsonValue arguments, opensuite.core.RepeaterControl.TabInfo shown) {
-        Change change = sendChange(arguments);
+        Change change = sendChange(arguments, shown);
         return answer(shown.id(), timeout(arguments), null, inRepeater(c -> { change(c, shown, change); return c.send(shown.id()); }));
     }
 

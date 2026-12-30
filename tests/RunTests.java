@@ -32,6 +32,7 @@ public final class RunTests {
         opensuite.mcp.McpServerTest.run();
         new opensuite.mcp.McpAgentsTest().run();
         new opensuite.mcp.McpRepeaterTest().run();
+        new opensuite.mcp.McpAccountsTest().run();
 
         new opensuite.core.ClipboardHistoryTest().run();
         new opensuite.core.ParameterParsingTest().run();
